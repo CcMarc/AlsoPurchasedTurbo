@@ -6,7 +6,7 @@
  * @author      Marcopolo
  * @copyright   2026
  * @license     GNU General Public License (GPL) - https://www.zen-cart.com/license/2_0.txt
- * @version     1.3.0
+ * @version     1.3.1
  * @updated     12-24-2026
  * @github      https://github.com/CcMarc/AlsoPurchasedTurbo
  */
@@ -56,10 +56,10 @@ class AlsoPurchasedTurboTemplates
                 $states[$template] = 'integrated';
             } elseif (strpos($content, self::SHIM_MARKER) !== false) {
                 $states[$template] = 'ok';
-            } elseif (strpos($content, self::CONNECTED) !== false) {
+            } elseif (strpos(self::code($content), self::CONNECTED) !== false) {
                 $states[$template] = 'connected';
             } else {
-                $states[$template] = preg_match(self::STOCK_QUERY, $content) === 1 ? 'own' : 'customized';
+                $states[$template] = preg_match(self::STOCK_QUERY, self::code($content)) === 1 ? 'own' : 'customized';
             }
         }
         return $states;
@@ -118,14 +118,32 @@ class AlsoPurchasedTurboTemplates
     {
         $file = self::file($template);
         $content = (string)@file_get_contents($file);
-        $connected = preg_replace(self::STOCK_QUERY, addcslashes(self::CONNECTED, '\\$'), $content, -1, $count);
-        return $count > 0 && @file_put_contents($file, $connected) === strlen($connected);
+        $found = preg_match_all(self::STOCK_QUERY, self::code($content), $matches, PREG_OFFSET_CAPTURE);
+        foreach (array_reverse($matches[0]) as [$text, $offset]) {
+            $content = substr_replace($content, self::CONNECTED, $offset, strlen($text));
+        }
+        return $found > 0 && @file_put_contents($file, $content) === strlen($content);
+    }
+
+    /** The file with its comments blanked out, every character in its place. */
+    private static function code(string $content): string
+    {
+        if (!function_exists('token_get_all')) {
+            return $content;
+        }
+        $code = '';
+        foreach (token_get_all($content) as $token) {
+            $text = is_array($token) ? $token[1] : $token;
+            $is_code = !is_array($token) || !in_array($token[0], [T_COMMENT, T_DOC_COMMENT, T_INLINE_HTML], true);
+            $code .= $is_code ? $text : str_repeat(' ', strlen($text));
+        }
+        return $code;
     }
 
     /**
      * Remove our files, put back what was there before and disconnect connected
      * modules, for every template, also ones no longer in use. Returns the
-     * connected files that could not be changed back.
+     * files that could not be put back, each with the message for the admin.
      */
     public static function restoreAll(): array
     {
@@ -134,11 +152,17 @@ class AlsoPurchasedTurboTemplates
         foreach (array_merge(glob($modules . '*/' . self::FILE) ?: [], glob($modules . '*/centerboxes/' . self::FILE) ?: []) as $file) {
             $content = (string)file_get_contents($file);
             if (strpos($content, self::SHIM_MARKER) !== false) {
+                $backup = dirname($file) . '/' . self::BACKUP;
                 self::removeShim($file);
+                if (is_file($backup)) {
+                    $failed[$backup] = APT_INSTALL_BACKUP_LEFT;
+                } elseif (strpos((string)@file_get_contents($file), self::SHIM_MARKER) !== false) {
+                    $failed[$file] = APT_INSTALL_NOT_DELETED;
+                }
             } elseif (strpos($content, self::CONNECTED) !== false) {
                 $content = str_replace(self::CONNECTED, self::NOT_CONNECTED, $content);
                 if (@file_put_contents($file, $content) !== strlen($content)) {
-                    $failed[] = $file;
+                    $failed[$file] = APT_INSTALL_NOT_DISCONNECTED;
                 }
             }
         }

@@ -6,7 +6,7 @@
 [![Zen Cart](https://badgen.net/badge/zen%20cart/2.1.0%2B/F6851F)](https://www.zen-cart.com/)
 [![License](https://badgen.net/badge/license/GPL-2.0/blue)](https://www.zen-cart.com/license/2_0.txt)
 [![Last Commit](https://badgen.net/github/last-commit/CcMarc/AlsoPurchasedTurbo/main)](https://github.com/CcMarc/AlsoPurchasedTurbo/commits/main)
-[![Release](https://badgen.net/github/release/CcMarc/AlsoPurchasedTurbo)](https://github.com/CcMarc/AlsoPurchasedTurbo/releases/latest)
+[![Release](https://badgen.net/github/release/CcMarc/AlsoPurchasedTurbo)](https://www.zen-cart.com/plugins/also-purchased-turbo-vb2443)
 
 Replaces Zen Cart's stock **"Customers who bought this product also
 purchased"** engine with a precomputed product-pair table, eliminating the
@@ -79,13 +79,14 @@ Everything lives on two admin pages:
    after seeding and on demand; set the limit to 0 to keep everything.
 
 2. **A checkout observer.** APT hooks
-   `NOTIFY_ORDER_DURING_CREATE_ADDED_PRODUCT_LINE_ITEM`, which fires inside
-   `order::create()` for every inserted line item — so storefront checkout
-   *and* any admin/plugin flow that creates orders through the order class
-   keeps the table current. Each line item is paired (in both directions)
-   with the items already written for the same order via tiny primary-key
-   upserts; a 5-item order adds roughly 20 sub-millisecond upserts in total.
-   No meaningful lock exposure at checkout.
+   `NOTIFY_ORDER_DURING_CREATE_ADDED_PRODUCT_LINE_ITEM`, which Zen Cart's
+   order class fires for every line item it saves, so each order placed in the
+   storefront keeps the table current, with the normal checkout and with
+   One-Page Checkout. Each line item is paired (in both directions) with the
+   items already written for the same order via tiny primary-key upserts; a
+   5-item order adds roughly 20 sub-millisecond upserts in total. A problem
+   with the pair table never stops an order: it is logged, and the order goes
+   through.
 
 3. **A module shim.** Zen Cart's own override mechanism
    (`zen_get_module_directory()`) checks
@@ -111,12 +112,12 @@ Everything lives on two admin pages:
 3. Go to **Tools > Also Purchased Turbo**. If your template is shown as
    **NOT CONNECTED** (ZCA Bootstrap and its clones, for example), click
    **"Connect"**.
-4. Click **"Seed / resume from order history"**. Seeding processes existing
+4. Click **"Seed / resume from order history"**. Seeding loads your existing
    orders in chunks and continues automatically until complete (then prunes
    automatically); it is safe to leave mid-run and resume later. Orders
-   placed meanwhile are counted at checkout. Until seeding completes, product
-   pages transparently use the stock query as a fallback, so the storefront
-   never regresses.
+   placed meanwhile are included, and every order is counted once. Until
+   seeding is complete, product pages keep using the stock query, so the box
+   shows what it showed before.
 
 > [!NOTE]
 > Placing the shim requires `includes/modules/<your_template>/` to be
@@ -129,8 +130,16 @@ Everything lives on two admin pages:
 Upload the new release's version folder alongside the old one inside
 `zc_plugins/AlsoPurchasedTurbo/`, then use Plugin Manager's **Upgrade**
 button. Upgrades are idempotent: schema and settings are brought current,
-admin-edited values are never touched, and the pair table is never rebuilt
-or dropped.
+admin-edited values are never touched, and a complete pair table is kept.
+
+From v1.3.0 or earlier with seeding unfinished: it starts over. The upgrade
+says so, and a click on **"Seed / resume from order history"** loads the
+orders again.
+
+From v1.3.0 or earlier with seeding complete: click **"Truncate and rebuild
+from scratch"** once if orders came in while you were seeding, or if you
+clicked Seed twice. Those versions could count such orders twice or leave the
+history out.
 
 From v1.2.1 or earlier on ZCA Bootstrap or a clone of it: open the Tools page
 afterwards and click **"Connect"**. Earlier versions had no effect there.
@@ -141,7 +150,7 @@ afterwards and click **"Connect"**. Earlier versions had no effect there.
 | ------- | ------- | ------- |
 | `APT_ENABLED` | `true` | Master switch; `false` = stock behavior exactly |
 | `APT_RANKING` | `Affinity` | `Affinity` (most bought together), `Recency` (closest to stock), or `Random` |
-| `APT_FALLBACK_STOCK` | `true` | Run the stock query for products with no pair data (e.g. mid-seed) |
+| `APT_FALLBACK_STOCK` | `true` | Use the stock query until seeding is complete, and for products with no pair data |
 | `APT_DEBUG_LOG` | `false` | JSON diagnostics to `logs/also_purchased_turbo_debug.log` |
 | `APT_MAX_PAIRS_PER_PRODUCT` | `50` | Pairs kept per product by the prune tool; `0` = unlimited |
 
@@ -197,7 +206,9 @@ like the stock query. `MoveNext()` and `MoveNextRandom()` both walk the list
 in ranking order.
 
 Files that were integrated with the longer code block of earlier versions,
-marked `APT-DATA-CONSUMER`, keep working and are left alone.
+marked `APT-DATA-CONSUMER`, keep working and are left alone. They read the
+pair table themselves, so while seeding is under way they show what is loaded
+so far.
 
 ### Back up & take over
 
@@ -221,14 +232,11 @@ Tested with the `responsive_classic` and ZCA Bootstrap 3.8.1 templates.
 ## Uninstall
 
 Plugin Manager > Uninstall removes the configuration group and keys, both
-admin pages and every APT shim (restoring any backed-up customized module),
-and changes connected templates back.
-The pair table is deliberately preserved so a reinstall doesn't require a
-reseed. To remove it as well:
-
-```sql
-DROP TABLE products_also_purchased;  -- add your DB_PREFIX if you use one
-```
+admin pages, the pair table, the debug log and every APT shim (restoring any
+backed-up customized module), and changes connected templates back. If the
+web-server user may not delete or change one of these files, a message names
+it. After another install, one click on **"Seed / resume from order history"**
+builds the pair table again.
 
 ## FAQ
 
@@ -250,11 +258,11 @@ orders simply re-enter through the checkout observer. Pruning survivors
 follow your configured ranking, so what the storefront displays never
 changes.
 
-**What about orders created outside checkout?** Anything that goes through
-the order class (including typical admin order-creation tooling) is captured
-live. Anything that writes `orders_products` with raw SQL is not — run
-**Truncate and rebuild** occasionally if you use such tooling, or don't
-worry about it: recommendation drift of a few orders is invisible to
+**What about orders created outside checkout?** Orders placed in the
+storefront are captured live. Orders that an admin page creates, that are
+written with raw SQL, or that are placed while the plugin is switched off are
+not. Run **Truncate and rebuild** occasionally if you have such orders, or
+don't worry about it: recommendation drift of a few orders is invisible to
 shoppers.
 
 **I switched templates and the Tools page shows the shim as MISSING.** Click
@@ -274,10 +282,9 @@ products** reclaims them.
 
 ## Links
 
-- [Zen Cart Plugin Library listing](https://www.zen-cart.com/downloads.php?do=file&id=2443)
+- [Download from the Zen Cart Plugin Library](https://www.zen-cart.com/plugins/also-purchased-turbo-vb2443)
 - [Zen Cart support thread](https://www.zen-cart.com/threads/207228)
 - [Questions and bug reports](https://github.com/CcMarc/AlsoPurchasedTurbo/issues)
-- [Releases](https://github.com/CcMarc/AlsoPurchasedTurbo/releases) — download the latest zip here
 - [Changelog](https://github.com/CcMarc/AlsoPurchasedTurbo/blob/main/CHANGELOG.md)
 
 ## Credits
