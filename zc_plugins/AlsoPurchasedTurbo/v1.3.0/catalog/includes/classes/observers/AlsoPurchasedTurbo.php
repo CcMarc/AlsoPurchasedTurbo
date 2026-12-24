@@ -2,15 +2,15 @@
 /**
  * Module: AlsoPurchasedTurbo
  *
- * @requires    Zen Cart 2.2.2 or later, PHP 8.0+ recommended
+ * @requires    Zen Cart 2.1.0 or later, PHP 8.0+ recommended
  * @author      Marcopolo
  * @copyright   2026
  * @license     GNU General Public License (GPL) - https://www.zen-cart.com/license/2_0.txt
- * @version     1.2.1
- * @updated     10-06-2026
+ * @version     1.3.0
+ * @updated     12-24-2026
  * @github      https://github.com/CcMarc/AlsoPurchasedTurbo
  */
-// Two responsibilities:
+// Three responsibilities:
 //
 // 1. Define APT_MODULE_PATH, the absolute path to this plugin version's
 //    also-purchased engine module. The template-directory shim requires this
@@ -28,6 +28,11 @@
 //    newly inserted product, in both directions, with the line items already
 //    written for the same order: stateless incremental pairing, no
 //    "order complete" event required.
+//
+// 3. Supply the list to the also-purchased module. A module asks this object
+//    in place of $db: ($GLOBALS['alsoPurchasedTurbo'] ?? $db)->ExecuteRandomMulti(...)
+//    The object exists only while the plugin is installed and enabled, so the
+//    same line runs the module's own query without it.
 //
 if (!defined('IS_ADMIN_FLAG')) {
     die('Illegal Access');
@@ -66,7 +71,96 @@ class AlsoPurchasedTurbo extends base
     }
 
     /**
-     * Diagnostic logger (shared by the observer and the storefront engine).
+     * Take the place of $db->ExecuteRandomMulti() and $db->Execute() in an
+     * also-purchased module: same arguments, same kind of result, filled from
+     * the pair table. The given query runs when the plugin is switched off, or
+     * when the product has no pairs and the stock fallback is on.
+     */
+    public function ExecuteRandomMulti(string $sql, $limit = 0): \queryFactoryResult
+    {
+        global $db;
+        return $this->alsoPurchased((int)$limit, static fn() => $db->ExecuteRandomMulti($sql, $limit));
+    }
+
+    public function Execute(string $sql, $limit = null): \queryFactoryResult
+    {
+        global $db;
+        return $this->alsoPurchased((int)($limit ?: MAX_DISPLAY_ALSO_PURCHASED), static fn() => $db->Execute($sql, $limit));
+    }
+
+    protected function alsoPurchased(int $limit, callable $stock_query): \queryFactoryResult
+    {
+        $started = microtime(true);
+        $products_id = (int)($_GET['products_id'] ?? 0);
+        $source = 'disabled';
+        $result = null;
+        if ($this->enabled) {
+            $result = $this->getPairs($products_id, $limit);
+            $source = $result->EOF ? 'none' : 'pair_table';
+            if ($result->EOF && defined('APT_FALLBACK_STOCK') && APT_FALLBACK_STOCK === 'true') {
+                $result = null;
+                $source = 'stock_fallback';
+            }
+        }
+        $result ??= $stock_query();
+
+        self::debugLog([
+            'event' => 'render',
+            'products_id' => $products_id,
+            'source' => $source,
+            'ranking' => defined('APT_RANKING') ? APT_RANKING : null,
+            'rows' => $result->RecordCount(),
+            'ms' => round((microtime(true) - $started) * 1000, 3),
+        ]);
+        return $result;
+    }
+
+    /**
+     * The pairs of a product in ranking order. The join to products enforces
+     * the status at read time, so disabled and deleted products never show.
+     */
+    protected function getPairs(int $products_id, int $limit): \queryFactoryResult
+    {
+        global $db;
+
+        switch (defined('APT_RANKING') ? APT_RANKING : 'Affinity') {
+            case 'Recency':
+                $order_by = 'ap.last_purchased DESC, ap.times_purchased DESC, ap.also_products_id';
+                break;
+            case 'Random':
+                $order_by = 'RAND()';
+                break;
+            default:
+                $order_by = 'ap.times_purchased DESC, ap.last_purchased DESC, ap.also_products_id';
+                break;
+        }
+
+        // Modules compare the number of rows with the display minimum, so read
+        // at least that many.
+        $rows = $limit > 0 ? max($limit, (int)MIN_DISPLAY_ALSO_PURCHASED) : 0;
+        $result = $db->ExecuteRandomMulti(
+            'SELECT p.products_id, p.products_image, ap.last_purchased AS date_purchased
+               FROM ' . TABLE_PRODUCTS_ALSO_PURCHASED . ' ap
+                    INNER JOIN ' . TABLE_PRODUCTS . ' p
+                        ON p.products_id = ap.also_products_id
+                       AND p.products_status = 1
+              WHERE ap.products_id = ' . $products_id . '
+              ORDER BY ' . $order_by . '
+              LIMIT ' . $rows,
+            $rows
+        );
+        if (!$result->EOF) {
+            // MoveNextRandom() and MoveNext() now both walk in ranking order
+            $result->limit = min($limit, count($result->result));
+            $result->result_random = array_keys($result->result);
+            $result->cursor = -1;
+            $result->MoveNextRandom();
+        }
+        return $result;
+    }
+
+    /**
+     * Diagnostic logger.
      * Writes one JSON line per event to logs/also_purchased_turbo_debug.log
      * when APT_DEBUG_LOG is 'true'; a no-op otherwise.
      */

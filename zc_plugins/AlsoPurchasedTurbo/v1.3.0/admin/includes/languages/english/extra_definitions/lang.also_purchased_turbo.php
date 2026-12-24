@@ -2,12 +2,12 @@
 /**
  * Module: AlsoPurchasedTurbo
  *
- * @requires    Zen Cart 2.2.2 or later, PHP 8.0+ recommended
+ * @requires    Zen Cart 2.1.0 or later, PHP 8.0+ recommended
  * @author      Marcopolo
  * @copyright   2026
  * @license     GNU General Public License (GPL) - https://www.zen-cart.com/license/2_0.txt
- * @version     1.2.1
- * @updated     10-06-2026
+ * @version     1.3.0
+ * @updated     12-24-2026
  * @github      https://github.com/CcMarc/AlsoPurchasedTurbo
  */
 if (!defined('IS_ADMIN_FLAG')) {
@@ -39,7 +39,7 @@ $define = [
     'APT_TEXT_SEED_NOT_STARTED_SHORT' => 'Not started',
     'APT_TEXT_SEED_NOT_STARTED' => 'product pages are using the stock-query fallback.',
     'APT_TEXT_SEED_IN_PROGRESS_SHORT' => 'In progress',
-    'APT_TEXT_SEED_IN_PROGRESS' => 'next orders_id to process: %s (of max %s).',
+    'APT_TEXT_SEED_IN_PROGRESS' => 'next orders_id to process: %s (last: %s).',
     'APT_TEXT_LAST_PRUNE' => 'Last prune',
     'APT_TEXT_LAST_OPTIMIZE' => 'Last optimize',
     'APT_TEXT_LAST_OPTIMIZE_NEVER' => 'Never run.',
@@ -47,12 +47,20 @@ $define = [
     'APT_TEXT_LAST_PRUNE_NEVER' => 'Never run.',
     'APT_TEXT_LAST_PRUNE_DETAIL' => '%s &mdash; %s &rarr; %s rows (%s removed, limit %s per product)',
 
-    'APT_TEXT_SHIMS_EXPLAIN' => 'Per active template, how the also-purchased data engine is wired in. OK and INTEGRATED both mean this plugin supplies the data.',
+    'APT_TEXT_SHIMS_EXPLAIN' => 'Per active template, where the also-purchased box gets its data. OK, CONNECTED and INTEGRATED all mean from this plugin.',
     'APT_TEXT_SHIM_OK' => 'OK',
     'APT_TEXT_SHIM_MISSING_SHORT' => 'MISSING',
     'APT_TEXT_SHIM_MISSING' => 'this template is using stock behavior. Use "Repair template shims" below.',
+    'APT_TEXT_SHIM_CONNECTED_SHORT' => 'CONNECTED',
+    'APT_TEXT_SHIM_CONNECTED' => 'the template\'s own module, reading this plugin\'s pair table.',
+    'APT_TEXT_SHIM_OWN_SHORT' => 'NOT CONNECTED',
+    'APT_TEXT_SHIM_OWN' => 'this template has its own also-purchased module, which still uses the stock query.',
+    'APT_BUTTON_CONNECT' => 'Connect',
+    'APT_HELP_CONNECT' => 'Changes one word in <code>%s</code>. The box keeps its look, and uninstalling changes it back.',
+    'APT_TEXT_CONNECT_OK' => 'Template "%s" is connected.',
+    'APT_TEXT_CONNECT_FAILED' => '%1$s could not be changed. Make it writable for the web-server user and try again, or change it by hand: in the line with SQL_ALSO_PURCHASED, put %2$s in place of $db->',
     'APT_TEXT_SHIM_FOREIGN_SHORT' => 'CUSTOMIZED',
-    'APT_TEXT_SHIM_FOREIGN' => 'a non-APT customized module is present &mdash; APT is NOT active for this template.',
+    'APT_TEXT_SHIM_FOREIGN' => 'this template has a customized also-purchased module &mdash; APT is NOT active for it. See the readme for how to connect it.',
     'APT_TEXT_SHIM_INTEGRATED_SHORT' => 'INTEGRATED',
     'APT_TEXT_SHIM_INTEGRATED' => 'template ships its own presentation reading this plugin\'s pair table.',
 
@@ -90,7 +98,7 @@ $define = [
     'APT_BUTTON_PURGE' => 'Purge pairs for deleted products',
     'APT_HELP_PURGE' => 'Removes pair rows that reference products no longer in the catalog. Deleted products never display either way (the storefront query checks the live products table); this just reclaims the rows.',
     'APT_BUTTON_REPAIR_SHIMS' => 'Repair template shims',
-    'APT_HELP_REPAIR_SHIMS' => 'Re-creates a missing shim for any active template (e.g. after switching templates). Never overwrites a customized module &mdash; those get an explicit per-template "Back up &amp; take over" button in the Template integration panel.',
+    'APT_HELP_REPAIR_SHIMS' => 'Re-creates a missing shim for any active template (e.g. after switching templates). Never touches a template\'s own module &mdash; those get their buttons in the Template integration panel.',
 
     'APT_TEXT_REBUILD_CONFIRM_JS' => 'Truncate the pair table and rebuild from scratch?',
     'APT_TEXT_SEED_GUARD' => 'The pair table already contains %s rows but no seed-progress pointer exists (typically after a reinstall). Seeding now would double-count the existing data, so it was not started. If the table is complete, nothing is needed (status has been set to Complete). To rebuild from scratch, use "Truncate and rebuild".',

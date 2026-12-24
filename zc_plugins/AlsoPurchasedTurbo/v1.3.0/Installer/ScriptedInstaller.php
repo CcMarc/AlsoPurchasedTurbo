@@ -2,12 +2,12 @@
 /**
  * Module: AlsoPurchasedTurbo
  *
- * @requires    Zen Cart 2.2.2 or later, PHP 8.0+ recommended
+ * @requires    Zen Cart 2.1.0 or later, PHP 8.0+ recommended
  * @author      Marcopolo
  * @copyright   2026
  * @license     GNU General Public License (GPL) - https://www.zen-cart.com/license/2_0.txt
- * @version     1.2.1
- * @updated     10-06-2026
+ * @version     1.3.0
+ * @updated     12-24-2026
  * @github      https://github.com/CcMarc/AlsoPurchasedTurbo
  */
 // Replaces the stock also_purchased engine with a precomputed pair table.
@@ -18,20 +18,22 @@ if (!defined('IS_ADMIN_FLAG')) {
 
 use Zencart\PluginSupport\ScriptedInstaller as ScriptedInstallBase;
 
+require_once dirname(__DIR__) . '/admin/includes/classes/AlsoPurchasedTurboTemplates.php';
+
 class ScriptedInstaller extends ScriptedInstallBase
 {
     protected string $configGroupTitle = 'Also Purchased Turbo';
 
-    // Marker string that identifies a shim file as ours; never change this
-    // between versions or uninstall will refuse to remove older shims.
-    public const SHIM_MARKER = 'APT-SHIM-MARKER';
-
     // Version the installer identifies as during install/upgrade. Bumped as
     // part of every release (see the version-bump checklist in the repo).
-    public const APT_CURRENT_VERSION = '1.2.1';
+    public const APT_CURRENT_VERSION = '1.3.0';
 
     protected function executeInstall()
     {
+        if (!$this->isZenCartSupported()) {
+            return false;
+        }
+
         $this->ensurePairTable();
 
         $cgi = $this->getOrCreateConfigGroupId(
@@ -70,30 +72,22 @@ class ScriptedInstaller extends ScriptedInstallBase
             }
         }
 
-        // -----
-        // Place the module-override shim for each active storefront template.
-        // zen_get_module_directory() is not plugin-aware, so this one file per
-        // template lives outside the plugin's directory; it is created here and
-        // removed (with any backup restored) on uninstall. Failure to write is
-        // reported but does not fail the install -- the Tools page provides a
-        // "repair" action and the storefront simply keeps stock behavior until
-        // the shim is in place.
-        //
-        // IMPORTANT: shim issues are reported through the messageStack, NOT
-        // the errorContainer -- BasePluginInstaller::processInstall() aborts
-        // the entire install if the errorContainer holds ANY error, and shim
-        // placement is deliberately non-critical (the storefront runs stock
-        // behavior until Tools > Also Purchased Turbo repairs it).
-        global $messageStack;
-        foreach ($this->installShims() as $shim_message) {
-            if (isset($messageStack)) {
-                $messageStack->add_session($shim_message, 'caution');
-            } else {
-                error_log('AlsoPurchasedTurbo install: ' . $shim_message);
-            }
-        }
+        $this->connectTemplates();
 
         return parent::executeInstall();
+    }
+
+    /**
+     * The installer helpers and the Product class exist from Zen Cart 2.1.0 on.
+     */
+    protected function isZenCartSupported(): bool
+    {
+        $version = PROJECT_VERSION_MAJOR . '.' . preg_replace('/[^0-9.].*$/', '', (string)PROJECT_VERSION_MINOR);
+        if (version_compare($version, '2.1.0', '>=')) {
+            return true;
+        }
+        $this->errorContainer->addError(0, APT_INSTALL_ZC_VERSION, true);
+        return false;
     }
 
     // -----
@@ -200,23 +194,40 @@ class ScriptedInstaller extends ScriptedInstallBase
         if (!defined('APT_SEED_PROGRESS')) {
             // On a REINSTALL the pair table was preserved from the previous
             // install; treat a populated table as already-seeded so the
-            // status is truthful and a stray "Seed" click can\'t double-count.
-            $apt_existing = $this->executeInstallerSelectQuery(
-                'SELECT 1 FROM ' . DB_PREFIX . 'products_also_purchased LIMIT 1'
-            );
-            $apt_seed_initial = ($apt_existing !== false && !$apt_existing->EOF) ? 'done' : '';
+            // status is truthful and a stray "Seed" click can't double-count.
             $this->addConfigurationKey('APT_SEED_PROGRESS', [
                 'configuration_title' => 'Seed progress (managed automatically)',
-                'configuration_value' => $apt_seed_initial,
-                'configuration_description' => '<br>Internal bookkeeping for the historical seeding process. Managed by Tools &gt; Also Purchased Turbo &mdash; do not edit by hand. Empty = not yet seeded; a number = next orders_id to process; <code>done</code> = seeding complete.',
+                'configuration_value' => $this->hasPairs() ? 'done' : $this->seedStart(),
+                'configuration_description' => '<br>Internal bookkeeping for the historical seeding process. Managed by Tools &gt; Also Purchased Turbo &mdash; do not edit by hand. Two numbers = the next and the last orders_id to seed (later orders are counted at checkout); <code>done</code> = seeding complete.',
                 'configuration_group_id' => $cgi,
                 'sort_order' => 90,
             ]);
         }
     }
 
-    protected function executeUpgrade($oldVersion)
+    /**
+     * Seeding covers the orders that exist now. The checkout observer counts
+     * every later one.
+     */
+    protected function seedStart(): string
     {
+        $last = $this->executeInstallerSelectQuery('SELECT MAX(orders_id) AS last_id FROM ' . DB_PREFIX . 'orders');
+        $last_id = (int)($last->fields['last_id'] ?? 0);
+        return $last_id === 0 ? 'done' : '1/' . $last_id;
+    }
+
+    protected function hasPairs(): bool
+    {
+        $pairs = $this->executeInstallerSelectQuery('SELECT 1 FROM ' . DB_PREFIX . 'products_also_purchased LIMIT 1');
+        return $pairs !== false && !$pairs->EOF;
+    }
+
+    protected function executeUpgrade($oldVersion = null)
+    {
+        if (!$this->isZenCartSupported()) {
+            return false;
+        }
+
         // Per the Zen Cart encapsulated-plugin guidance, no version-gated
         // dispatch: every step below is idempotent and self-healing, bringing
         // ANY older install to the current state. $oldVersion is
@@ -234,6 +245,11 @@ class ScriptedInstaller extends ScriptedInstallBase
         // admin-edited values are never touched.
         $this->insertConfigurationKeys($cgi);
 
+        // v1.3.0: seeding that has not started yet gets a last order.
+        if (defined('APT_SEED_PROGRESS') && APT_SEED_PROGRESS === '' && !$this->hasPairs()) {
+            $this->updateConfigurationKey('APT_SEED_PROGRESS', ['configuration_value' => $this->seedStart()]);
+        }
+
         // Heal admin-page registrations and template shims (both fully
         // guarded; integrated/customized modules are never touched).
         if (function_exists('zen_register_admin_page')) {
@@ -245,24 +261,25 @@ class ScriptedInstaller extends ScriptedInstallBase
             }
         }
 
-        global $messageStack;
-        foreach ($this->installShims() as $shim_message) {
-            if (isset($messageStack)) {
-                $messageStack->add_session($shim_message, 'caution');
-            }
-        }
+        $this->connectTemplates();
 
         return parent::executeUpgrade($oldVersion);
     }
 
     protected function executeUninstall()
     {
-        // Remove shims we own (marker-verified) and restore any backups.
-        $this->removeShims();
+        // Remove our module files, restore any backups and disconnect the
+        // templates that were connected.
+        foreach (AlsoPurchasedTurboTemplates::restoreAll() as $file) {
+            $this->tell(sprintf(APT_INSTALL_NOT_DISCONNECTED, $file));
+        }
 
         if (function_exists('zen_deregister_admin_pages')) {
             zen_deregister_admin_pages(['toolsAlsoPurchasedTurbo', 'configAlsoPurchasedTurbo']);
         }
+        $this->executeInstallerSql(
+            'DELETE FROM ' . DB_PREFIX . "admin_pages_to_profiles WHERE page_key IN ('toolsAlsoPurchasedTurbo', 'configAlsoPurchasedTurbo')"
+        );
 
         $this->deleteConfigurationKeys(['APT_ENABLED', 'APT_RANKING', 'APT_FALLBACK_STOCK', 'APT_DEBUG_LOG', 'APT_MAX_PAIRS_PER_PRODUCT', 'APT_PRUNE_STATS', 'APT_OPTIMIZE_STATS', 'APT_SEED_PROGRESS']);
         $this->deleteConfigurationGroup($this->configGroupTitle, true);
@@ -275,103 +292,42 @@ class ScriptedInstaller extends ScriptedInstallBase
     }
 
     // -----
-    // Shim management -------------------------------------------------------
+    // Template files --------------------------------------------------------
     // -----
 
     /**
-     * The shim's content. It resolves the plugin's engine through the
-     * APT_MODULE_PATH constant defined by the plugin's observer (which is only
-     * loaded when the plugin is installed AND enabled), so the shim needs no
-     * version number baked in and self-defuses to stock behavior if the plugin
-     * is disabled, upgraded, or removed while the shim remains.
+     * Give each template in use our module file, except a template that has a
+     * module of its own: that one is never changed without the admin asking for
+     * it on the Tools page. None of this stops the install, because a template
+     * without the plugin's data simply keeps the stock query.
      */
-    protected function getShimContent(): string
+    protected function connectTemplates(): void
     {
-        return '<?php' . "\n"
-            . '// ' . self::SHIM_MARKER . "\n"
-            . '// Installed by the Also Purchased Turbo plugin; removed by its uninstaller.' . "\n"
-            . '// Safe to delete manually: the store then reverts to the stock also_purchased module.' . "\n"
-            . 'if (defined(\'APT_MODULE_PATH\') && is_file(APT_MODULE_PATH)) {' . "\n"
-            . '    require APT_MODULE_PATH;' . "\n"
-            . '} else {' . "\n"
-            . '    require DIR_FS_CATALOG . DIR_WS_MODULES . \'also_purchased_products.php\';' . "\n"
-            . '}' . "\n";
+        AlsoPurchasedTurboTemplates::removeUnusedShims();
+        foreach (AlsoPurchasedTurboTemplates::states() as $template => $state) {
+            if ($state === 'missing' || $state === 'ok') {
+                if (!AlsoPurchasedTurboTemplates::writeShim($template)) {
+                    $this->tell(sprintf(APT_INSTALL_TEMPLATE_NOT_WRITABLE, AlsoPurchasedTurboTemplates::file($template)));
+                }
+            } elseif ($state === 'own') {
+                $this->tell(sprintf(APT_INSTALL_TEMPLATE_OWN, $template));
+            } elseif ($state === 'customized') {
+                $this->tell(sprintf(APT_INSTALL_TEMPLATE_CUSTOMIZED, $template));
+            }
+        }
     }
 
     /**
-     * Installs a shim into includes/modules/<template_dir>/ for every active
-     * storefront template. A pre-existing customized module file (no marker)
-     * is backed up alongside as .pre-APT.php.bak, never overwritten blindly.
-     *
-     * @return array error/warning strings (empty on full success)
+     * Through the message stack, not the error container: any entry there
+     * aborts the install.
      */
-    protected function installShims(): array
+    protected function tell(string $message): void
     {
-        $errors = [];
-        $modules_dir = DIR_FS_CATALOG . DIR_WS_MODULES;
-
-        $templates = $this->executeInstallerSelectQuery(
-            'SELECT DISTINCT template_dir FROM ' . DB_PREFIX . 'template_select'
-        );
-        if ($templates === false) {
-            return ['APT: could not read template_select; no shims installed. Use Tools > Also Purchased Turbo to repair.'];
-        }
-
-        foreach ($templates as $tpl) {
-            $template_dir = basename($tpl['template_dir']); // sanity: no path segments
-            if ($template_dir === '' || $template_dir === 'template_default') {
-                continue;
-            }
-            $target_dir = $modules_dir . $template_dir;
-            $target = $target_dir . '/also_purchased_products.php';
-
-            if (!is_dir($target_dir) && !@mkdir($target_dir, 0755, true)) {
-                $errors[] = 'APT: unable to create ' . $target_dir . '; shim not installed for template "' . $template_dir . '".';
-                continue;
-            }
-
-            if (is_file($target)) {
-                $existing = (string)file_get_contents($target);
-                if (strpos($existing, 'APT-DATA-CONSUMER') !== false) {
-                    // The template ships its own presentation that reads APT's
-                    // pair table directly (integrated module). Leave it alone.
-                    continue;
-                }
-                if (strpos($existing, self::SHIM_MARKER) === false) {
-                    // A store-customized data module occupies the override
-                    // slot. Never replace someone's customization silently --
-                    // report it and leave the decision to the admin via the
-                    // Tools page's explicit "Back up & take over" action.
-                    $errors[] = 'APT notice: template "' . $template_dir . '" has a customized also_purchased module, so APT is NOT active for that template yet. Review it under Tools > Also Purchased Turbo: use "Back up & take over" to switch to APT, or integrate it (see the readme).';
-                    continue;
-                }
-                // Ours (marker present): fall through and rewrite freshly.
-            }
-
-            if (@file_put_contents($target, $this->getShimContent()) === false) {
-                $errors[] = 'APT: could not write shim to ' . $target . '. Check permissions, then use Tools > Also Purchased Turbo to repair.';
-            }
-        }
-        return $errors;
-    }
-
-    /**
-     * Removes every marker-verified shim under includes/modules/<anything>/,
-     * including ones stranded by template switches, restoring backups.
-     */
-    protected function removeShims(): void
-    {
-        $candidates = glob(DIR_FS_CATALOG . DIR_WS_MODULES . '*/also_purchased_products.php') ?: [];
-        foreach ($candidates as $file) {
-            $contents = (string)file_get_contents($file);
-            if (strpos($contents, self::SHIM_MARKER) === false) {
-                continue; // not ours -- leave it alone
-            }
-            @unlink($file);
-            $backup = dirname($file) . '/also_purchased_products.pre-APT.php.bak';
-            if (is_file($backup)) {
-                @rename($backup, $file);
-            }
+        global $messageStack;
+        if (isset($messageStack)) {
+            $messageStack->add_session($message, 'caution');
+        } else {
+            error_log($message);
         }
     }
 }
