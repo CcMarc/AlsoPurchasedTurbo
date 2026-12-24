@@ -3,6 +3,38 @@
 File headers (`@version` / `@updated`) record the release that LAST MODIFIED
 each file, not the current release — same convention as Zen Cart core.
 
+## v1.3.1 (12-24-2026)
+
+Deploy pattern: **Plugin Manager upgrade**. No new settings. If seeding was
+not finished, it starts over: click **"Seed / resume from order history"**
+after the upgrade. If orders came in while you were seeding with an earlier
+version, or if you clicked Seed twice, click **"Truncate and rebuild from
+scratch"** once.
+
+- Fixed: until the order history was loaded, one new order could shrink the
+  also-purchased box to a single product or hide it. With the stock-query
+  fallback on, product pages now use the stock query until seeding is
+  complete.
+- Fixed: seeding that was started twice, or cut off partway, counted orders
+  twice. Every order is now counted once, also one that comes in during
+  seeding or a rebuild.
+- Fixed: an error in the pair table stopped the checkout. Now the order goes
+  through, product pages use the stock query, and the error is logged.
+- Fixed: an order without a date stopped the seeding for good.
+- Fixed: after an upgrade in the middle of seeding, or with a pair table that
+  an earlier install had left behind, orders could be missing or counted
+  twice. In both cases the pair table now starts over.
+- Fixed: a module with the stock line only in a comment was offered
+  **"Connect"** and then shown as CONNECTED. Comments no longer count.
+- Fixed: a template name posted as an array logged a PHP warning.
+- Uninstall also removes the pair table and the debug log. It names every
+  file that it could not delete or put back.
+- Pruning waits until seeding is complete.
+- The values that the plugin manages itself (seed progress, last prune, last
+  optimize) can no longer be edited on the settings page.
+- README corrected: orders created on an admin page are not counted at
+  checkout.
+
 ## v1.3.0 (12-24-2026)
 
 Deploy pattern: **Plugin Manager upgrade**. No new settings. On ZCA Bootstrap

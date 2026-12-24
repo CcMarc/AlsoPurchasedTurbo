@@ -6,7 +6,7 @@
  * @author      Marcopolo
  * @copyright   2026
  * @license     GNU General Public License (GPL) - https://www.zen-cart.com/license/2_0.txt
- * @version     1.3.0
+ * @version     1.3.1
  * @updated     12-24-2026
  * @github      https://github.com/CcMarc/AlsoPurchasedTurbo
  */
@@ -17,92 +17,37 @@
 //
 require 'includes/application_top.php';
 
+require_once __DIR__ . '/includes/classes/AlsoPurchasedTurboSeeding.php';
 require_once __DIR__ . '/includes/classes/AlsoPurchasedTurboTemplates.php';
 
-// Orders per INSERT..SELECT statement. Each chunk is one grouped pass over a
-// bounded orders_id range; multiple chunks run per request within the time
-// budget below, so even multi-million-row stores seed without timeouts.
-const APT_SEED_ORDERS_PER_CHUNK = 500;
-const APT_SEED_TIME_BUDGET_SECONDS = 8;
+// Seeding and pruning work for this long per request, then the page continues
+// by itself, so even multi-million-row stores finish without timeouts.
+const APT_STEP_SECONDS = 8;
 
 $action = $_POST['action'] ?? '';
-$apt_auto_continue = false;
-$apt_chain_prune_after_seed = false;
+$apt_messages = [];
+$apt_continue = '';
+$apt_prune_state = ['cursor' => 0, 'deleted' => 0];
 
 // -----
 // Helpers ------------------------------------------------------------------
 // -----
 
-function apt_set_seed_progress(string $value): void
-{
-    global $db;
-    $db->Execute(
-        "UPDATE " . TABLE_CONFIGURATION . "
-            SET configuration_value = '" . zen_db_input($value) . "', last_modified = NOW()
-          WHERE configuration_key = 'APT_SEED_PROGRESS'
-          LIMIT 1"
-    );
-}
-
-function apt_get_seed_progress(): string
-{
-    global $db;
-    // Read fresh from the db (the defined constant is stale within a request).
-    $result = $db->Execute(
-        "SELECT configuration_value FROM " . TABLE_CONFIGURATION . "
-          WHERE configuration_key = 'APT_SEED_PROGRESS' LIMIT 1"
-    );
-    return $result->EOF ? '' : (string)$result->fields['configuration_value'];
-}
-
-function apt_max_orders_id(): int
-{
-    global $db;
-    $result = $db->Execute('SELECT MAX(orders_id) AS max_id FROM ' . TABLE_ORDERS);
-    return $result->EOF ? 0 : (int)$result->fields['max_id'];
-}
-
 /**
- * The next and the last orders_id to seed. Progress is stored as "next/last";
- * versions before 1.3.0 stored no last order.
- *
- * @return array{int, int}
+ * One request at a time seeds, rebuilds or prunes. Another one, after a double
+ * click for example, waits until that one has finished its step.
  */
-function apt_seed_position(string $progress): array
-{
-    [$next, $last] = explode('/', $progress . '/');
-    return [max(1, (int)$next), $last === '' ? apt_max_orders_id() : (int)$last];
-}
-
-/**
- * Seed one orders_id range into the pair table. COUNT(DISTINCT orders_id)
- * collapses duplicate line items (same product, different attributes) to one
- * co-purchase per order pair.
- */
-function apt_seed_range(int $start, int $end): void
+function apt_wait_for_turn(): bool
 {
     global $db;
-    $db->Execute(
-        'INSERT INTO ' . TABLE_PRODUCTS_ALSO_PURCHASED . '
-            (products_id, also_products_id, times_purchased, last_purchased)
-         SELECT opa.products_id,
-                opb.products_id,
-                COUNT(DISTINCT opa.orders_id),
-                MAX(o.date_purchased)
-           FROM ' . TABLE_ORDERS_PRODUCTS . ' opa
-                INNER JOIN ' . TABLE_ORDERS_PRODUCTS . ' opb
-                    ON opb.orders_id = opa.orders_id
-                   AND opb.products_id <> opa.products_id
-                INNER JOIN ' . TABLE_ORDERS . ' o
-                    ON o.orders_id = opa.orders_id
-          WHERE opa.orders_id BETWEEN ' . $start . ' AND ' . $end . '
-            AND opa.products_id > 0
-            AND opb.products_id > 0
-          GROUP BY opa.products_id, opb.products_id
-          ON DUPLICATE KEY UPDATE
-             times_purchased = times_purchased + VALUES(times_purchased),
-             last_purchased = GREATEST(last_purchased, VALUES(last_purchased))'
-    );
+    $turn = $db->Execute("SELECT GET_LOCK('" . md5(DB_DATABASE . DB_PREFIX . 'also_purchased_turbo') . "', 20) AS mine");
+    return (int)$turn->fields['mine'] === 1;
+}
+
+function apt_posted_template(): string
+{
+    $template_dir = $_POST['template_dir'] ?? '';
+    return is_string($template_dir) ? basename($template_dir) : '';
 }
 
 /**
@@ -158,6 +103,23 @@ function apt_table_size(): array
     ];
 }
 
+/**
+ * @return array{pair_rows:int, products_covered:int}
+ */
+function apt_pair_counts(): array
+{
+    global $db;
+    $result = $db->Execute(
+        'SELECT COUNT(*) AS pair_rows, COUNT(DISTINCT products_id) AS products_covered
+           FROM ' . TABLE_PRODUCTS_ALSO_PURCHASED . '
+          WHERE products_id > 0'
+    );
+    return [
+        'pair_rows' => (int)$result->fields['pair_rows'],
+        'products_covered' => (int)$result->fields['products_covered'],
+    ];
+}
+
 function apt_format_mb(int $bytes): string
 {
     return number_format($bytes / 1048576, 1) . ' MB';
@@ -191,6 +153,12 @@ function apt_config_group_id(): int
 // Actions ------------------------------------------------------------------
 // -----
 
+if (in_array($action, ['seed', 'rebuild', 'prune_pairs'], true) && !apt_wait_for_turn()) {
+    $apt_messages[] = [APT_TEXT_BUSY, 'caution'];
+    $apt_continue = ($action === 'seed') ? 'apt_seed' : '';
+    $action = 'wait';
+}
+
 if ($action === 'save_display_settings') {
     $updates = [
         'MIN_DISPLAY_ALSO_PURCHASED' => max(0, (int)($_POST['min_display'] ?? 0)),
@@ -205,79 +173,44 @@ if ($action === 'save_display_settings') {
               LIMIT 1"
         );
     }
-    $messageStack->add(APT_TEXT_DISPLAY_SETTINGS_SAVED, 'success');
+    $apt_messages[] = [APT_TEXT_DISPLAY_SETTINGS_SAVED, 'success'];
 }
 
 if ($action === 'rebuild') {
-    // Later orders are counted by the checkout observer, so seeding ends at
-    // the last order that exists now.
-    $db->Execute('TRUNCATE TABLE ' . TABLE_PRODUCTS_ALSO_PURCHASED);
-    apt_set_seed_progress('1/' . apt_max_orders_id());
-    $messageStack->add(APT_TEXT_REBUILD_RESET, 'caution');
+    AlsoPurchasedTurboSeeding::startOver();
 }
-
 if ($action === 'seed' || $action === 'rebuild') {
-    $progress = apt_get_seed_progress();
+    $stop_at = microtime(true) + APT_STEP_SECONDS;
+    do {
+        $more = AlsoPurchasedTurboSeeding::step();
+    } while ($more && microtime(true) < $stop_at);
 
-    // Guard: a populated pair table with no progress pointer means the
-    // pointer was lost (typically uninstall/reinstall, which preserves the
-    // table but recreates the config key). Seeding from orders_id 1 into
-    // existing rows would double-count every pair -- mark done instead and
-    // direct the admin to Rebuild if a from-scratch pass is wanted.
-    if ($progress === '') {
-        $apt_guard = $db->Execute('SELECT COUNT(*) AS pair_rows FROM ' . TABLE_PRODUCTS_ALSO_PURCHASED);
-        if ((int)$apt_guard->fields['pair_rows'] > 0) {
-            apt_set_seed_progress('done');
-            $messageStack->add(sprintf(APT_TEXT_SEED_GUARD, number_format((float)$apt_guard->fields['pair_rows'])), 'caution');
-            $progress = 'done';
-        }
-    }
-
-    if ($progress !== 'done') {
-        [$next, $last] = apt_seed_position($progress);
-        $stop_at = microtime(true) + APT_SEED_TIME_BUDGET_SECONDS;
-        $first_processed = $next;
-
-        while ($next <= $last && microtime(true) < $stop_at) {
-            $end = min($next + APT_SEED_ORDERS_PER_CHUNK - 1, $last);
-            apt_seed_range($next, $end);
-            $next = $end + 1;
-        }
-
-        if ($next > $last) {
-            apt_set_seed_progress('done');
-            $counts = $db->Execute(
-                'SELECT COUNT(*) AS pair_rows, COUNT(DISTINCT products_id) AS products_covered
-                   FROM ' . TABLE_PRODUCTS_ALSO_PURCHASED
-            );
-            $messageStack->add(sprintf(APT_TEXT_SEED_COMPLETE, number_format((float)$counts->fields['pair_rows']), number_format((float)$counts->fields['products_covered'])), 'success');
-            if ((int)apt_get_config('APT_MAX_PAIRS_PER_PRODUCT') > 0) {
-                $messageStack->add(APT_TEXT_SEED_PRUNE_CHAIN, 'caution');
-                $apt_chain_prune_after_seed = true;
-            }
-        } else {
-            apt_set_seed_progress($next . '/' . $last);
-            $messageStack->add(sprintf(APT_TEXT_SEED_CHUNK_DONE, number_format($first_processed), number_format($next - 1)), 'success');
-            $apt_auto_continue = true;
+    if ($more) {
+        $apt_messages[] = [sprintf(APT_TEXT_SEED_CHUNK_DONE, number_format(AlsoPurchasedTurboSeeding::loadedTo()), number_format(AlsoPurchasedTurboSeeding::lastOrder())), 'success'];
+        $apt_continue = 'apt_seed';
+    } else {
+        $counts = apt_pair_counts();
+        $apt_messages[] = [sprintf(APT_TEXT_SEED_COMPLETE, number_format($counts['pair_rows']), number_format($counts['products_covered'])), 'success'];
+        if ((int)apt_get_config('APT_MAX_PAIRS_PER_PRODUCT') > 0) {
+            $action = 'prune_pairs';
         }
     }
 }
-
-$apt_auto_continue_prune = false;
-$apt_prune_state = null;
 
 if ($action === 'prune_pairs') {
     $apt_limit = max(0, (int)apt_get_config('APT_MAX_PAIRS_PER_PRODUCT'));
     if ($apt_limit === 0) {
-        $messageStack->add(APT_TEXT_PRUNE_DISABLED, 'caution');
+        $apt_messages[] = [APT_TEXT_PRUNE_DISABLED, 'caution'];
+    } elseif (!AlsoPurchasedTurboSeeding::isComplete()) {
+        $apt_messages[] = [APT_TEXT_PRUNE_WAITS, 'caution'];
     } else {
         $apt_cursor = max(0, (int)($_POST['prune_cursor'] ?? 0));
         $apt_deleted = max(0, (int)($_POST['prune_deleted'] ?? 0));
         $apt_order_by = apt_prune_order_by();
-        $apt_stop_at = microtime(true) + APT_SEED_TIME_BUDGET_SECONDS;
+        $apt_stop_at = microtime(true) + APT_STEP_SECONDS;
         $apt_done = false;
 
-        while (microtime(true) < $apt_stop_at) {
+        do {
             // Next batch of products holding more pairs than the limit,
             // walked in products_id order via cursor (index-only scan).
             $batch = $db->Execute(
@@ -320,25 +253,24 @@ if ($action === 'prune_pairs') {
                     break;
                 }
             }
-        }
+        } while (microtime(true) < $apt_stop_at);
 
         if ($apt_done) {
             // Persist the run for the status panel: before = after + removed.
-            $apt_after = $db->Execute('SELECT COUNT(*) AS c FROM ' . TABLE_PRODUCTS_ALSO_PURCHASED);
-            $apt_after_rows = (int)$apt_after->fields['c'];
+            $apt_after_rows = apt_pair_counts()['pair_rows'];
             $db->Execute(
                 "UPDATE " . TABLE_CONFIGURATION . "
                     SET configuration_value = '" . zen_db_input(date('Y-m-d H:i:s') . '|' . ($apt_after_rows + $apt_deleted) . '|' . $apt_after_rows . '|' . $apt_limit) . "', last_modified = NOW()
                   WHERE configuration_key = 'APT_PRUNE_STATS'
                   LIMIT 1"
             );
-            $messageStack->add(sprintf(APT_TEXT_PRUNE_COMPLETE, number_format($apt_deleted), number_format($apt_limit)), 'success');
+            $apt_messages[] = [sprintf(APT_TEXT_PRUNE_COMPLETE, number_format($apt_deleted), number_format($apt_limit)), 'success'];
             if ($apt_deleted >= 100000) {
-                $messageStack->add(APT_TEXT_PRUNE_OPTIMIZE_HINT, 'caution');
+                $apt_messages[] = [APT_TEXT_PRUNE_OPTIMIZE_HINT, 'caution'];
             }
         } else {
-            $messageStack->add(sprintf(APT_TEXT_PRUNE_CHUNK_DONE, number_format($apt_cursor), number_format($apt_deleted)), 'success');
-            $apt_auto_continue_prune = true;
+            $apt_messages[] = [sprintf(APT_TEXT_PRUNE_CHUNK_DONE, number_format($apt_cursor), number_format($apt_deleted)), 'success'];
+            $apt_continue = 'apt_prune';
             $apt_prune_state = ['cursor' => $apt_cursor, 'deleted' => $apt_deleted];
         }
     }
@@ -349,19 +281,19 @@ if ($action === 'purge') {
         'DELETE ap FROM ' . TABLE_PRODUCTS_ALSO_PURCHASED . ' ap
                 LEFT JOIN ' . TABLE_PRODUCTS . ' pa ON pa.products_id = ap.products_id
                 LEFT JOIN ' . TABLE_PRODUCTS . ' pb ON pb.products_id = ap.also_products_id
-          WHERE pa.products_id IS NULL
-             OR pb.products_id IS NULL'
+          WHERE ap.products_id > 0
+            AND (pa.products_id IS NULL OR pb.products_id IS NULL)'
     );
-    $messageStack->add(sprintf(APT_TEXT_PURGED, number_format((float)$db->affectedRows())), 'success');
+    $apt_messages[] = [sprintf(APT_TEXT_PURGED, number_format((float)$db->affectedRows())), 'success'];
 }
 
 if ($action === 'connect_template') {
-    $template_dir = basename((string)($_POST['template_dir'] ?? ''));
+    $template_dir = apt_posted_template();
     if ((AlsoPurchasedTurboTemplates::states()[$template_dir] ?? '') === 'own') {
         if (AlsoPurchasedTurboTemplates::connect($template_dir)) {
-            $messageStack->add(sprintf(APT_TEXT_CONNECT_OK, $template_dir), 'success');
+            $apt_messages[] = [sprintf(APT_TEXT_CONNECT_OK, $template_dir), 'success'];
         } else {
-            $messageStack->add(sprintf(APT_TEXT_CONNECT_FAILED, AlsoPurchasedTurboTemplates::file($template_dir), AlsoPurchasedTurboTemplates::CONNECTED), 'error');
+            $apt_messages[] = [sprintf(APT_TEXT_CONNECT_FAILED, AlsoPurchasedTurboTemplates::file($template_dir), AlsoPurchasedTurboTemplates::CONNECTED), 'error'];
         }
     }
 }
@@ -369,14 +301,14 @@ if ($action === 'connect_template') {
 if ($action === 'takeover_shim') {
     // Explicit, per-template, admin-confirmed: back up a customized (non-APT)
     // module and install the shim in its place. Backup is restored on uninstall.
-    $template_dir = basename((string)($_POST['template_dir'] ?? ''));
+    $template_dir = apt_posted_template();
     $state = AlsoPurchasedTurboTemplates::states()[$template_dir] ?? '';
     if (($state === 'own' || $state === 'customized') && !AlsoPurchasedTurboTemplates::usesCenterboxes($template_dir)) {
         $target = AlsoPurchasedTurboTemplates::file($template_dir);
         $target_dir = dirname($target);
         $backup = $target_dir . '/' . AlsoPurchasedTurboTemplates::BACKUP;
         if (is_file($backup)) {
-            $messageStack->add(sprintf(APT_TEXT_TAKEOVER_BACKUP_EXISTS, $template_dir), 'error');
+            $apt_messages[] = [sprintf(APT_TEXT_TAKEOVER_BACKUP_EXISTS, $template_dir), 'error'];
         } else {
             $backed_up = @rename($target, $backup);
             if (!$backed_up && @copy($target, $backup)) {
@@ -389,11 +321,11 @@ if ($action === 'takeover_shim') {
                 $diagnosis = !is_writable($target_dir)
                     ? sprintf(APT_TEXT_DIR_NOT_WRITABLE, $target_dir)
                     : sprintf(APT_TEXT_PERMS_UNCLEAR, $target);
-                $messageStack->add(sprintf(APT_TEXT_TAKEOVER_FAILED, $template_dir) . ' ' . $diagnosis, 'error');
+                $apt_messages[] = [sprintf(APT_TEXT_TAKEOVER_FAILED, $template_dir) . ' ' . $diagnosis, 'error'];
             } elseif (!AlsoPurchasedTurboTemplates::writeShim($template_dir)) {
-                $messageStack->add(sprintf(APT_TEXT_SHIM_WRITE_FAILED, $target), 'error');
+                $apt_messages[] = [sprintf(APT_TEXT_SHIM_WRITE_FAILED, $target), 'error'];
             } else {
-                $messageStack->add(sprintf(APT_TEXT_TAKEOVER_OK, $template_dir), 'success');
+                $apt_messages[] = [sprintf(APT_TEXT_TAKEOVER_OK, $template_dir), 'success'];
             }
         }
     }
@@ -415,7 +347,7 @@ if ($action === 'optimize_table') {
           WHERE configuration_key = 'APT_OPTIMIZE_STATS'
           LIMIT 1"
     );
-    $messageStack->add(sprintf(APT_TEXT_OPTIMIZE_DONE, apt_format_mb($apt_size_after['bytes']), apt_format_mb($apt_reclaimed)), 'success');
+    $apt_messages[] = [sprintf(APT_TEXT_OPTIMIZE_DONE, apt_format_mb($apt_size_after['bytes']), apt_format_mb($apt_reclaimed)), 'success'];
 }
 
 if ($action === 'repair_shims') {
@@ -425,21 +357,27 @@ if ($action === 'repair_shims') {
             AlsoPurchasedTurboTemplates::writeShim($template_dir);
         }
     }
-    $messageStack->add(APT_TEXT_SHIMS_REPAIRED, 'success');
+    $apt_messages[] = [APT_TEXT_SHIMS_REPAIRED, 'success'];
+}
+
+foreach ($apt_messages as [$apt_text, $apt_type]) {
+    if ($apt_continue === '') {
+        $messageStack->add_session($apt_text, $apt_type);
+    } else {
+        $messageStack->add($apt_text, $apt_type);
+    }
+}
+if ($action !== '' && $apt_continue === '') {
+    zen_redirect(zen_href_link(FILENAME_ALSO_PURCHASED_TURBO));
 }
 
 // -----
 // Page state ----------------------------------------------------------------
 // -----
 
-$stats = $db->Execute(
-    'SELECT COUNT(*) AS pair_rows, COUNT(DISTINCT products_id) AS products_covered
-       FROM ' . TABLE_PRODUCTS_ALSO_PURCHASED
-);
-$pair_rows = (int)$stats->fields['pair_rows'];
-$products_covered = (int)$stats->fields['products_covered'];
-$seed_progress = apt_get_seed_progress();
-[$seed_next, $seed_last] = apt_seed_position($seed_progress);
+$counts = apt_pair_counts();
+$seed_complete = AlsoPurchasedTurboSeeding::isComplete();
+$seed_loaded = AlsoPurchasedTurboSeeding::loadedTo();
 $template_states = AlsoPurchasedTurboTemplates::states();
 $display_settings = apt_get_stock_display_settings();
 $apt_gid = apt_config_group_id();
@@ -489,11 +427,11 @@ $apt_settings_summary = [
                         </tr>
                         <tr>
                             <td><?php echo APT_TEXT_PAIR_ROWS; ?></td>
-                            <td><?php echo number_format($pair_rows); ?></td>
+                            <td><?php echo number_format($counts['pair_rows']); ?></td>
                         </tr>
                         <tr>
                             <td><?php echo APT_TEXT_PRODUCTS_COVERED; ?></td>
-                            <td><?php echo number_format($products_covered); ?></td>
+                            <td><?php echo number_format($counts['products_covered']); ?></td>
                         </tr>
                         <tr>
                             <td><?php echo APT_TEXT_TABLE_SIZE; ?></td>
@@ -511,12 +449,15 @@ $apt_settings_summary = [
                             <td><?php echo APT_TEXT_SEED_STATE; ?></td>
                             <td>
                                 <?php
-                                if ($seed_progress === 'done') {
+                                if ($seed_complete) {
                                     echo '<span class="label label-success">' . APT_TEXT_SEED_DONE . '</span>';
-                                } elseif ($seed_next <= 1) {
-                                    echo '<span class="label label-warning">' . APT_TEXT_SEED_NOT_STARTED_SHORT . '</span> ' . APT_TEXT_SEED_NOT_STARTED;
                                 } else {
-                                    echo '<span class="label label-info">' . APT_TEXT_SEED_IN_PROGRESS_SHORT . '</span> ' . sprintf(APT_TEXT_SEED_IN_PROGRESS, number_format($seed_next), number_format($seed_last));
+                                    echo ($seed_loaded === 0)
+                                        ? '<span class="label label-warning">' . APT_TEXT_SEED_NOT_STARTED_SHORT . '</span> '
+                                        : '<span class="label label-info">' . APT_TEXT_SEED_IN_PROGRESS_SHORT . '</span> ' . sprintf(APT_TEXT_SEED_IN_PROGRESS, number_format($seed_loaded), number_format(AlsoPurchasedTurboSeeding::lastOrder())) . ' ';
+                                    if (defined('APT_ENABLED') && APT_ENABLED === 'true') {
+                                        echo (defined('APT_FALLBACK_STOCK') && APT_FALLBACK_STOCK === 'true') ? APT_TEXT_SEED_STOCK_QUERY : APT_TEXT_SEED_NO_FALLBACK;
+                                    }
                                 }
                                 ?>
                             </td>
@@ -709,8 +650,8 @@ $apt_settings_summary = [
                             <td style="vertical-align: middle;">
                                 <?php echo zen_draw_form('apt_prune', FILENAME_ALSO_PURCHASED_TURBO, '', 'post', '', true); ?>
                                     <?php echo zen_draw_hidden_field('action', 'prune_pairs'); ?>
-                                    <?php echo zen_draw_hidden_field('prune_cursor', ($apt_prune_state['cursor'] ?? 0), 'id="apt-prune-cursor"'); ?>
-                                    <?php echo zen_draw_hidden_field('prune_deleted', ($apt_prune_state['deleted'] ?? 0), 'id="apt-prune-deleted"'); ?>
+                                    <?php echo zen_draw_hidden_field('prune_cursor', $apt_prune_state['cursor'], 'id="apt-prune-cursor"'); ?>
+                                    <?php echo zen_draw_hidden_field('prune_deleted', $apt_prune_state['deleted'], 'id="apt-prune-deleted"'); ?>
                                     <button type="submit" class="btn btn-default btn-block"><?php echo APT_BUTTON_PRUNE; ?></button>
                                 </form>
                             </td>
@@ -742,19 +683,11 @@ $apt_settings_summary = [
         </div>
     </div>
 
-<?php if ($apt_auto_continue === true) { ?>
+<?php if ($apt_continue !== '') { ?>
     <script>
-        // Seeding incomplete: automatically continue with the next chunk set.
+        // Not finished yet: continue with the next step.
         setTimeout(function () {
-            document.forms['apt_seed'].submit();
-        }, 400);
-    </script>
-<?php } ?>
-<?php if ($apt_auto_continue_prune === true || $apt_chain_prune_after_seed === true) { ?>
-    <script>
-        // Pruning in progress (or auto-started after seeding): continue.
-        setTimeout(function () {
-            document.forms['apt_prune'].submit();
+            document.forms['<?php echo $apt_continue; ?>'].submit();
         }, 400);
     </script>
 <?php } ?>

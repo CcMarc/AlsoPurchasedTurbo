@@ -6,7 +6,7 @@
  * @author      Marcopolo
  * @copyright   2026
  * @license     GNU General Public License (GPL) - https://www.zen-cart.com/license/2_0.txt
- * @version     1.3.0
+ * @version     1.3.1
  * @updated     12-24-2026
  * @github      https://github.com/CcMarc/AlsoPurchasedTurbo
  */
@@ -20,14 +20,13 @@
 //    with no version string baked into the shim.
 //
 // 2. Maintain the products_also_purchased pair table incrementally. We hook
-//    NOTIFY_ORDER_DURING_CREATE_ADDED_PRODUCT_LINE_ITEM -- fired inside
-//    order::create() for every inserted line item -- rather than a
-//    checkout_process notifier, so any code path that creates orders through
-//    the order class (storefront checkout, admin/order-copy tooling, most
-//    order-creating plugins) keeps the table current. Each event pairs the
-//    newly inserted product, in both directions, with the line items already
-//    written for the same order: stateless incremental pairing, no
-//    "order complete" event required.
+//    NOTIFY_ORDER_DURING_CREATE_ADDED_PRODUCT_LINE_ITEM -- fired by the order
+//    class for every inserted line item -- rather than a checkout_process
+//    notifier, so every storefront code path that creates an order keeps the
+//    table current. Each event pairs the newly inserted product, in both
+//    directions, with the line items already written for the same order:
+//    stateless incremental pairing, no "order complete" event required.
+//    Orders created on an admin page are not seen here.
 //
 // 3. Supply the list to the also-purchased module. A module asks this object
 //    in place of $db: ($GLOBALS['alsoPurchasedTurbo'] ?? $db)->ExecuteRandomMulti(...)
@@ -73,8 +72,9 @@ class AlsoPurchasedTurbo extends base
     /**
      * Take the place of $db->ExecuteRandomMulti() and $db->Execute() in an
      * also-purchased module: same arguments, same kind of result, filled from
-     * the pair table. The given query runs when the plugin is switched off, or
-     * when the product has no pairs and the stock fallback is on.
+     * the pair table. The given query runs when the plugin is switched off. With
+     * the stock fallback on, it also runs until the order history is loaded and
+     * for a product without pairs.
      */
     public function ExecuteRandomMulti(string $sql, $limit = 0): \queryFactoryResult
     {
@@ -92,17 +92,18 @@ class AlsoPurchasedTurbo extends base
     {
         $started = microtime(true);
         $products_id = (int)($_GET['products_id'] ?? 0);
-        $source = 'disabled';
+        $fallback = defined('APT_FALLBACK_STOCK') && APT_FALLBACK_STOCK === 'true';
+        $complete = defined('APT_SEED_PROGRESS') && APT_SEED_PROGRESS === 'done';
         $result = null;
-        if ($this->enabled) {
-            $result = $this->getPairs($products_id, $limit);
-            $source = $result->EOF ? 'none' : 'pair_table';
-            if ($result->EOF && defined('APT_FALLBACK_STOCK') && APT_FALLBACK_STOCK === 'true') {
-                $result = null;
-                $source = 'stock_fallback';
-            }
+        if ($this->enabled && ($complete || !$fallback)) {
+            $result = $this->safely(fn() => $this->getPairs($products_id, $limit));
         }
-        $result ??= $stock_query();
+        if ($result === null || ($result->EOF && $fallback)) {
+            $source = $this->enabled ? 'stock_fallback' : 'disabled';
+            $result = $stock_query();
+        } else {
+            $source = $result->EOF ? 'none' : 'pair_table';
+        }
 
         self::debugLog([
             'event' => 'render',
@@ -194,6 +195,11 @@ class AlsoPurchasedTurbo extends base
             return;
         }
 
+        if ($this->isLeftToSeeding($orders_id)) {
+            self::debugLog(['event' => 'observer_left_to_seeding', 'orders_id' => $orders_id, 'products_id' => $products_id]);
+            return;
+        }
+
         // -----
         // If this same product already appears as another line item of this
         // order (same product, different attributes), its pairings were
@@ -217,7 +223,7 @@ class AlsoPurchasedTurbo extends base
         // for this order, in both directions. Tiny primary-key upserts; a
         // k-item order performs this k times for a total of k*(k-1) upserts.
         //
-        $db->Execute(
+        $this->safely(static fn() => $db->Execute(
             'INSERT INTO ' . TABLE_PRODUCTS_ALSO_PURCHASED . '
                 (products_id, also_products_id, times_purchased, last_purchased)
              SELECT DISTINCT op.products_id, ' . $products_id . ', 1, NOW()
@@ -229,9 +235,9 @@ class AlsoPurchasedTurbo extends base
              ON DUPLICATE KEY UPDATE
                 times_purchased = times_purchased + 1,
                 last_purchased = NOW()'
-        );
+        ));
 
-        $db->Execute(
+        $this->safely(static fn() => $db->Execute(
             'INSERT INTO ' . TABLE_PRODUCTS_ALSO_PURCHASED . '
                 (products_id, also_products_id, times_purchased, last_purchased)
              SELECT DISTINCT ' . $products_id . ', op.products_id, 1, NOW()
@@ -243,8 +249,67 @@ class AlsoPurchasedTurbo extends base
              ON DUPLICATE KEY UPDATE
                 times_purchased = times_purchased + 1,
                 last_purchased = NOW()'
-        );
+        ));
 
         self::debugLog(['event' => 'observer_pairs_recorded', 'orders_id' => $orders_id, 'products_id' => $products_id]);
+    }
+
+    /**
+     * While the order history is being loaded, an order that the seeding has
+     * yet to reach is counted there and not here. See AlsoPurchasedTurboSeeding
+     * for the two rows that hold its position.
+     */
+    protected function isLeftToSeeding(int $orders_id): bool
+    {
+        global $db;
+
+        $seeding = $this->safely(static fn() => $db->ExecuteNoCache(
+            'SELECT c.configuration_value, ap.also_products_id, ap.times_purchased
+               FROM ' . TABLE_CONFIGURATION . ' c
+                    LEFT JOIN ' . TABLE_PRODUCTS_ALSO_PURCHASED . " ap
+                        ON ap.products_id = 0
+              WHERE c.configuration_key = 'APT_SEED_PROGRESS'"
+        ));
+        $loaded = 0;
+        $last = PHP_INT_MAX;
+        foreach ($seeding ?? [] as $row) {
+            if ($row['configuration_value'] === 'done') {
+                return false;
+            }
+            if ($row['also_products_id'] !== null) {
+                if ((int)$row['also_products_id'] === 0) {
+                    $loaded = (int)$row['times_purchased'];
+                } else {
+                    $last = (int)$row['times_purchased'];
+                }
+            }
+        }
+        return $orders_id > $loaded && $orders_id <= $last;
+    }
+
+    /**
+     * A recommendation must never stop an order or a product page: a deadlock
+     * is tried again, and any other error is logged and answered with null.
+     */
+    protected function safely(callable $query): ?\queryFactoryResult
+    {
+        global $db;
+
+        $die_on_errors = $db->dieOnErrors;
+        $db->dieOnErrors = false;
+        for ($try = 1; $try <= 3; $try++) {
+            $db->error_number = 0;
+            $result = $query();
+            if ((int)$db->error_number !== 1213) {
+                break;
+            }
+        }
+        $db->dieOnErrors = $die_on_errors;
+        if ((int)$db->error_number === 0) {
+            return $result;
+        }
+        trigger_error('Also Purchased Turbo: ' . $db->error_text, E_USER_WARNING);
+        $db->error_number = 0;
+        return null;
     }
 }
