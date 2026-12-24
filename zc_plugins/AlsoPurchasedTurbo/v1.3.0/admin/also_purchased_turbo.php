@@ -2,28 +2,28 @@
 /**
  * Module: AlsoPurchasedTurbo
  *
- * @requires    Zen Cart 2.2.2 or later, PHP 8.0+ recommended
+ * @requires    Zen Cart 2.1.0 or later, PHP 8.0+ recommended
  * @author      Marcopolo
  * @copyright   2026
  * @license     GNU General Public License (GPL) - https://www.zen-cart.com/license/2_0.txt
- * @version     1.2.0
- * @updated     07-26-2026
+ * @version     1.3.0
+ * @updated     12-24-2026
  * @github      https://github.com/CcMarc/AlsoPurchasedTurbo
  */
-// Tools page: engine status, template-shim health/repair/takeover, related
+// Tools page: engine status, template connection/repair/takeover, related
 // display settings (the stock Zen Cart keys the also-purchased box honors),
 // historical seeding (chunked, resumable, auto-continuing), full rebuild,
 // and stale-pair purge.
 //
 require 'includes/application_top.php';
 
+require_once __DIR__ . '/includes/classes/AlsoPurchasedTurboTemplates.php';
+
 // Orders per INSERT..SELECT statement. Each chunk is one grouped pass over a
 // bounded orders_id range; multiple chunks run per request within the time
 // budget below, so even multi-million-row stores seed without timeouts.
 const APT_SEED_ORDERS_PER_CHUNK = 500;
 const APT_SEED_TIME_BUDGET_SECONDS = 8;
-
-const APT_SHIM_MARKER = 'APT-SHIM-MARKER';
 
 $action = $_POST['action'] ?? '';
 $apt_auto_continue = false;
@@ -63,6 +63,18 @@ function apt_max_orders_id(): int
 }
 
 /**
+ * The next and the last orders_id to seed. Progress is stored as "next/last";
+ * versions before 1.3.0 stored no last order.
+ *
+ * @return array{int, int}
+ */
+function apt_seed_position(string $progress): array
+{
+    [$next, $last] = explode('/', $progress . '/');
+    return [max(1, (int)$next), $last === '' ? apt_max_orders_id() : (int)$last];
+}
+
+/**
  * Seed one orders_id range into the pair table. COUNT(DISTINCT orders_id)
  * collapses duplicate line items (same product, different attributes) to one
  * co-purchase per order pair.
@@ -91,54 +103,6 @@ function apt_seed_range(int $start, int $end): void
              times_purchased = times_purchased + VALUES(times_purchased),
              last_purchased = GREATEST(last_purchased, VALUES(last_purchased))'
     );
-}
-
-function apt_shim_path_for(string $template_dir): string
-{
-    return DIR_FS_CATALOG . DIR_WS_MODULES . basename($template_dir) . '/also_purchased_products.php';
-}
-
-function apt_shim_content(): string
-{
-    return '<?php' . "\n"
-        . '// ' . APT_SHIM_MARKER . "\n"
-        . '// Installed by the Also Purchased Turbo plugin; removed by its uninstaller.' . "\n"
-        . '// Safe to delete manually: the store then reverts to the stock also_purchased module.' . "\n"
-        . 'if (defined(\'APT_MODULE_PATH\') && is_file(APT_MODULE_PATH)) {' . "\n"
-        . '    require APT_MODULE_PATH;' . "\n"
-        . '} else {' . "\n"
-        . '    require DIR_FS_CATALOG . DIR_WS_MODULES . \'also_purchased_products.php\';' . "\n"
-        . '}' . "\n";
-}
-
-/**
- * @return array [template_dir => 'ok'|'missing'|'foreign'|'integrated']
- */
-function apt_shim_status(): array
-{
-    global $db;
-    $status = [];
-    $templates = $db->Execute('SELECT DISTINCT template_dir FROM ' . TABLE_TEMPLATE_SELECT);
-    foreach ($templates as $tpl) {
-        $template_dir = basename($tpl['template_dir']);
-        if ($template_dir === '' || $template_dir === 'template_default') {
-            continue;
-        }
-        $path = apt_shim_path_for($template_dir);
-        if (!is_file($path)) {
-            $status[$template_dir] = 'missing';
-        } else {
-            $contents = (string)file_get_contents($path);
-            if (strpos($contents, 'APT-DATA-CONSUMER') !== false) {
-                $status[$template_dir] = 'integrated';
-            } elseif (strpos($contents, APT_SHIM_MARKER) === false) {
-                $status[$template_dir] = 'foreign';
-            } else {
-                $status[$template_dir] = 'ok';
-            }
-        }
-    }
-    return $status;
 }
 
 /**
@@ -245,14 +209,14 @@ if ($action === 'save_display_settings') {
 }
 
 if ($action === 'rebuild') {
+    // Later orders are counted by the checkout observer, so seeding ends at
+    // the last order that exists now.
     $db->Execute('TRUNCATE TABLE ' . TABLE_PRODUCTS_ALSO_PURCHASED);
-    apt_set_seed_progress('');
-    $messageStack->add_session(APT_TEXT_REBUILD_RESET, 'caution');
-    zen_redirect(zen_href_link(FILENAME_ALSO_PURCHASED_TURBO, 'autoseed=1'));
+    apt_set_seed_progress('1/' . apt_max_orders_id());
+    $messageStack->add(APT_TEXT_REBUILD_RESET, 'caution');
 }
 
-if ($action === 'seed' || isset($_GET['autoseed'])) {
-    $max_orders_id = apt_max_orders_id();
+if ($action === 'seed' || $action === 'rebuild') {
     $progress = apt_get_seed_progress();
 
     // Guard: a populated pair table with no progress pointer means the
@@ -269,18 +233,18 @@ if ($action === 'seed' || isset($_GET['autoseed'])) {
         }
     }
 
-    if ($progress !== 'done' && $max_orders_id > 0) {
-        $next = ($progress === '') ? 1 : (int)$progress;
+    if ($progress !== 'done') {
+        [$next, $last] = apt_seed_position($progress);
         $stop_at = microtime(true) + APT_SEED_TIME_BUDGET_SECONDS;
         $first_processed = $next;
 
-        while ($next <= $max_orders_id && microtime(true) < $stop_at) {
-            $end = $next + APT_SEED_ORDERS_PER_CHUNK - 1;
+        while ($next <= $last && microtime(true) < $stop_at) {
+            $end = min($next + APT_SEED_ORDERS_PER_CHUNK - 1, $last);
             apt_seed_range($next, $end);
             $next = $end + 1;
         }
 
-        if ($next > $max_orders_id) {
+        if ($next > $last) {
             apt_set_seed_progress('done');
             $counts = $db->Execute(
                 'SELECT COUNT(*) AS pair_rows, COUNT(DISTINCT products_id) AS products_covered
@@ -292,7 +256,7 @@ if ($action === 'seed' || isset($_GET['autoseed'])) {
                 $apt_chain_prune_after_seed = true;
             }
         } else {
-            apt_set_seed_progress((string)$next);
+            apt_set_seed_progress($next . '/' . $last);
             $messageStack->add(sprintf(APT_TEXT_SEED_CHUNK_DONE, number_format($first_processed), number_format($next - 1)), 'success');
             $apt_auto_continue = true;
         }
@@ -391,15 +355,26 @@ if ($action === 'purge') {
     $messageStack->add(sprintf(APT_TEXT_PURGED, number_format((float)$db->affectedRows())), 'success');
 }
 
+if ($action === 'connect_template') {
+    $template_dir = basename((string)($_POST['template_dir'] ?? ''));
+    if ((AlsoPurchasedTurboTemplates::states()[$template_dir] ?? '') === 'own') {
+        if (AlsoPurchasedTurboTemplates::connect($template_dir)) {
+            $messageStack->add(sprintf(APT_TEXT_CONNECT_OK, $template_dir), 'success');
+        } else {
+            $messageStack->add(sprintf(APT_TEXT_CONNECT_FAILED, AlsoPurchasedTurboTemplates::file($template_dir), AlsoPurchasedTurboTemplates::CONNECTED), 'error');
+        }
+    }
+}
+
 if ($action === 'takeover_shim') {
     // Explicit, per-template, admin-confirmed: back up a customized (non-APT)
     // module and install the shim in its place. Backup is restored on uninstall.
-    $template_dir = basename($_POST['template_dir'] ?? '');
-    $status = apt_shim_status();
-    if ($template_dir !== '' && ($status[$template_dir] ?? '') === 'foreign') {
-        $target = apt_shim_path_for($template_dir);
+    $template_dir = basename((string)($_POST['template_dir'] ?? ''));
+    $state = AlsoPurchasedTurboTemplates::states()[$template_dir] ?? '';
+    if (($state === 'own' || $state === 'customized') && !AlsoPurchasedTurboTemplates::usesCenterboxes($template_dir)) {
+        $target = AlsoPurchasedTurboTemplates::file($template_dir);
         $target_dir = dirname($target);
-        $backup = $target_dir . '/also_purchased_products.pre-APT.php.bak';
+        $backup = $target_dir . '/' . AlsoPurchasedTurboTemplates::BACKUP;
         if (is_file($backup)) {
             $messageStack->add(sprintf(APT_TEXT_TAKEOVER_BACKUP_EXISTS, $template_dir), 'error');
         } else {
@@ -415,7 +390,7 @@ if ($action === 'takeover_shim') {
                     ? sprintf(APT_TEXT_DIR_NOT_WRITABLE, $target_dir)
                     : sprintf(APT_TEXT_PERMS_UNCLEAR, $target);
                 $messageStack->add(sprintf(APT_TEXT_TAKEOVER_FAILED, $template_dir) . ' ' . $diagnosis, 'error');
-            } elseif (@file_put_contents($target, apt_shim_content()) === false) {
+            } elseif (!AlsoPurchasedTurboTemplates::writeShim($template_dir)) {
                 $messageStack->add(sprintf(APT_TEXT_SHIM_WRITE_FAILED, $target), 'error');
             } else {
                 $messageStack->add(sprintf(APT_TEXT_TAKEOVER_OK, $template_dir), 'success');
@@ -444,15 +419,11 @@ if ($action === 'optimize_table') {
 }
 
 if ($action === 'repair_shims') {
-    foreach (apt_shim_status() as $template_dir => $state) {
-        if ($state !== 'missing') {
-            continue; // never overwrite a foreign (customized) module from here
+    AlsoPurchasedTurboTemplates::removeUnusedShims();
+    foreach (AlsoPurchasedTurboTemplates::states() as $template_dir => $state) {
+        if ($state === 'missing') { // never overwrite a template's own module from here
+            AlsoPurchasedTurboTemplates::writeShim($template_dir);
         }
-        $dir = dirname(apt_shim_path_for($template_dir));
-        if (!is_dir($dir)) {
-            @mkdir($dir, 0755, true);
-        }
-        @file_put_contents(apt_shim_path_for($template_dir), apt_shim_content());
     }
     $messageStack->add(APT_TEXT_SHIMS_REPAIRED, 'success');
 }
@@ -468,8 +439,8 @@ $stats = $db->Execute(
 $pair_rows = (int)$stats->fields['pair_rows'];
 $products_covered = (int)$stats->fields['products_covered'];
 $seed_progress = apt_get_seed_progress();
-$max_orders_id = apt_max_orders_id();
-$shim_status = apt_shim_status();
+[$seed_next, $seed_last] = apt_seed_position($seed_progress);
+$template_states = AlsoPurchasedTurboTemplates::states();
 $display_settings = apt_get_stock_display_settings();
 $apt_gid = apt_config_group_id();
 
@@ -493,9 +464,8 @@ $apt_settings_summary = [
 
 <div class="container-fluid apt-admin">
 <style>
-    /* Pin px sizes per SMC admin CSS convention (see admin-css-rem-vs-px doc).
-       ZC 2.x admin Bootstrap sizes <code> at 90% of parent, which renders
-       small; pin it to the standard 12px. Scoped to this page only. */
+    /* The admin's Bootstrap sizes <code> at 90% of its parent, which renders
+       small. Pinned in px, for this page only. */
     .apt-admin code { font-size: 12px; }
     .apt-admin .text-muted { font-size: 13px; }
 </style>
@@ -543,10 +513,10 @@ $apt_settings_summary = [
                                 <?php
                                 if ($seed_progress === 'done') {
                                     echo '<span class="label label-success">' . APT_TEXT_SEED_DONE . '</span>';
-                                } elseif ($seed_progress === '') {
+                                } elseif ($seed_next <= 1) {
                                     echo '<span class="label label-warning">' . APT_TEXT_SEED_NOT_STARTED_SHORT . '</span> ' . APT_TEXT_SEED_NOT_STARTED;
                                 } else {
-                                    echo '<span class="label label-info">' . APT_TEXT_SEED_IN_PROGRESS_SHORT . '</span> ' . sprintf(APT_TEXT_SEED_IN_PROGRESS, number_format((int)$seed_progress), number_format($max_orders_id));
+                                    echo '<span class="label label-info">' . APT_TEXT_SEED_IN_PROGRESS_SHORT . '</span> ' . sprintf(APT_TEXT_SEED_IN_PROGRESS, number_format($seed_next), number_format($seed_last));
                                 }
                                 ?>
                             </td>
@@ -599,25 +569,37 @@ $apt_settings_summary = [
                     <p class="text-muted" style="margin-top: 0;"><?php echo APT_TEXT_SHIMS_EXPLAIN; ?></p>
                     <table class="table table-condensed" style="margin-bottom: 0;">
                         <?php
-                        if (count($shim_status) === 0) {
+                        if (count($template_states) === 0) {
                             echo '<tr><td>&mdash;</td></tr>';
                         }
-                        foreach ($shim_status as $template_dir => $state) {
-                            $dir_writable = is_writable(dirname(apt_shim_path_for($template_dir)));
-                            echo '<tr><td style="width: 30%;"><code>' . htmlspecialchars($template_dir) . '</code></td><td>';
-                            if ($state === 'ok') {
-                                echo '<span class="label label-success">' . APT_TEXT_SHIM_OK . '</span>';
-                            } elseif ($state === 'integrated') {
-                                echo '<span class="label label-success">' . APT_TEXT_SHIM_INTEGRATED_SHORT . '</span> ' . APT_TEXT_SHIM_INTEGRATED;
-                            } elseif ($state === 'missing') {
-                                echo '<span class="label label-danger">' . APT_TEXT_SHIM_MISSING_SHORT . '</span> ' . APT_TEXT_SHIM_MISSING;
-                            } elseif ($state === 'foreign') {
-                                echo '<span class="label label-warning">' . APT_TEXT_SHIM_FOREIGN_SHORT . '</span> ' . APT_TEXT_SHIM_FOREIGN;
+                        $apt_state_labels = [
+                            'ok' => ['success', APT_TEXT_SHIM_OK, ''],
+                            'connected' => ['success', APT_TEXT_SHIM_CONNECTED_SHORT, APT_TEXT_SHIM_CONNECTED],
+                            'integrated' => ['success', APT_TEXT_SHIM_INTEGRATED_SHORT, APT_TEXT_SHIM_INTEGRATED],
+                            'missing' => ['danger', APT_TEXT_SHIM_MISSING_SHORT, APT_TEXT_SHIM_MISSING],
+                            'own' => ['warning', APT_TEXT_SHIM_OWN_SHORT, APT_TEXT_SHIM_OWN],
+                            'customized' => ['warning', APT_TEXT_SHIM_FOREIGN_SHORT, APT_TEXT_SHIM_FOREIGN],
+                        ];
+                        foreach ($template_states as $template_dir => $state) {
+                            [$apt_color, $apt_short, $apt_text] = $apt_state_labels[$state];
+                            $apt_file = AlsoPurchasedTurboTemplates::file($template_dir);
+                            $apt_folder = dirname($apt_file);
+                            $dir_writable = is_writable(is_dir($apt_folder) ? $apt_folder : dirname($apt_folder));
+                            echo '<tr><td style="width: 30%;"><code>' . htmlspecialchars($template_dir) . '</code></td><td>'
+                                . '<span class="label label-' . $apt_color . '">' . $apt_short . '</span> ' . $apt_text;
+                            if (!$dir_writable && in_array($state, ['missing', 'own', 'customized'], true)) {
+                                echo '<br><span class="text-danger">' . sprintf(APT_TEXT_DIR_NOT_WRITABLE, htmlspecialchars($apt_folder)) . '</span>';
                             }
-                            if (!$dir_writable && ($state === 'missing' || $state === 'foreign')) {
-                                echo '<br><span class="text-danger">' . sprintf(APT_TEXT_DIR_NOT_WRITABLE, htmlspecialchars(dirname(apt_shim_path_for($template_dir)))) . '</span>';
+                            if ($state === 'own') {
+                                echo '<div style="margin-top: 5px;">'
+                                    . zen_draw_form('apt_connect_' . $template_dir, FILENAME_ALSO_PURCHASED_TURBO, '', 'post', 'style="display:inline;"', true)
+                                    . zen_draw_hidden_field('action', 'connect_template')
+                                    . zen_draw_hidden_field('template_dir', $template_dir)
+                                    . '<button type="submit" class="btn btn-xs btn-primary">' . APT_BUTTON_CONNECT . '</button></form> '
+                                    . '<span class="text-muted">' . sprintf(APT_HELP_CONNECT, htmlspecialchars(str_replace(DIR_FS_CATALOG, '', $apt_file))) . '</span>'
+                                    . '</div>';
                             }
-                            if ($state === 'foreign' && $dir_writable) {
+                            if (($state === 'own' || $state === 'customized') && $dir_writable && !AlsoPurchasedTurboTemplates::usesCenterboxes($template_dir)) {
                                 echo '<div style="margin-top: 5px;">'
                                     . zen_draw_form('apt_takeover_' . $template_dir, FILENAME_ALSO_PURCHASED_TURBO, '', 'post', 'style="display:inline;" onsubmit="return confirm(\'' . sprintf(APT_TEXT_TAKEOVER_CONFIRM_JS, addslashes($template_dir)) . '\');"', true)
                                     . zen_draw_hidden_field('action', 'takeover_shim')

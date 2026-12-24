@@ -1,8 +1,34 @@
 # Also Purchased Turbo — Changelog
 
 File headers (`@version` / `@updated`) record the release that LAST MODIFIED
-each file, not the current release — same convention as Zen Cart core. Files
-unchanged since v1.0.0 intentionally keep their v1.0.0 stamp.
+each file, not the current release — same convention as Zen Cart core.
+
+## v1.3.0 (12-24-2026)
+
+Deploy pattern: **Plugin Manager upgrade**. No new settings. On ZCA Bootstrap
+or a clone of it, click **"Connect"** on the Tools page afterwards.
+
+- NEW: works on ZCA Bootstrap, its clones and other templates that bring
+  their own also-purchased module. A **"Connect"** button on the Tools page
+  changes one word in that module, so the box keeps its look and reads the
+  pair table. Uninstall changes it back. Until now the plugin had no effect
+  on these templates.
+- NEW: a customized module is integrated with one word instead of a 30-line
+  code block. Files with the `APT-DATA-CONSUMER` marker keep working as they
+  are.
+- Fixed: the Tools page showed OK for templates that never load the plugin's
+  file.
+- Fixed: an order placed between the install and the first seeding stopped
+  the seeding, so the order history was not loaded.
+- Fixed: an order placed while seeding runs was counted twice.
+- Security: seeding could be started by a link. It now needs the admin
+  security token, like every other action.
+- Fixed: uninstall left the plugin's entries in the admin profiles, and an
+  empty folder it had created for a template.
+- Fixed: on a Zen Cart version before 2.1.0 the installer shows a message
+  instead of an error page.
+- License file added. The README and the file headers name the same Zen Cart
+  versions.
 
 ## v1.2.1 (10-06-2026)
 
