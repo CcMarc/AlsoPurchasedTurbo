@@ -6,8 +6,8 @@
  * @author      Marcopolo
  * @copyright   2026
  * @license     GNU General Public License (GPL) - https://www.zen-cart.com/license/2_0.txt
- * @version     1.3.1
- * @updated     12-24-2026
+ * @version     1.3.2
+ * @updated     12-25-2026
  * @github      https://github.com/CcMarc/AlsoPurchasedTurbo
  */
 // Replaces the stock also_purchased engine with a precomputed pair table.
@@ -27,7 +27,7 @@ class ScriptedInstaller extends ScriptedInstallBase
 
     // Version the installer identifies as during install/upgrade. Bumped as
     // part of every release (see the version-bump checklist in the repo).
-    public const APT_CURRENT_VERSION = '1.3.1';
+    public const APT_CURRENT_VERSION = '1.3.2';
 
     protected function executeInstall()
     {
@@ -221,10 +221,20 @@ class ScriptedInstaller extends ScriptedInstallBase
 
         $this->insertConfigurationKeys($cgi);
 
-        // Before v1.3.1 an unfinished pair table could hold orders twice, or
-        // not say which ones it holds. It starts over.
+        // An unfinished pair table of an earlier version can hold orders twice,
+        // or not say which ones it holds. It starts over.
         if (defined('APT_SEED_PROGRESS') && APT_SEED_PROGRESS !== 'done' && !AlsoPurchasedTurboSeeding::isStarted()) {
             $this->startSeeding();
+        }
+
+        // A complete one is without the row 0/2, which the checkout observer
+        // reads and locks. Orders placed at the same moment would all lock the
+        // gap where it is missing, and get in each other's way.
+        if (AlsoPurchasedTurboSeeding::isComplete()) {
+            $this->executeInstallerSql(
+                'INSERT IGNORE INTO ' . DB_PREFIX . 'products_also_purchased (products_id, also_products_id, times_purchased, last_purchased)
+                 VALUES (0, 2, 0, NOW())'
+            );
         }
 
         // Heal admin-page registrations and template shims (both fully

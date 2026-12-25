@@ -6,8 +6,8 @@
  * @author      Marcopolo
  * @copyright   2026
  * @license     GNU General Public License (GPL) - https://www.zen-cart.com/license/2_0.txt
- * @version     1.3.1
- * @updated     12-24-2026
+ * @version     1.3.2
+ * @updated     12-25-2026
  * @github      https://github.com/CcMarc/AlsoPurchasedTurbo
  */
 // Three responsibilities:
@@ -195,11 +195,6 @@ class AlsoPurchasedTurbo extends base
             return;
         }
 
-        if ($this->isLeftToSeeding($orders_id)) {
-            self::debugLog(['event' => 'observer_left_to_seeding', 'orders_id' => $orders_id, 'products_id' => $products_id]);
-            return;
-        }
-
         // -----
         // If this same product already appears as another line item of this
         // order (same product, different attributes), its pairings were
@@ -219,77 +214,55 @@ class AlsoPurchasedTurbo extends base
         }
 
         // -----
+        // The last line item that the seeding counts, from row 0/2 of the pair
+        // table (see AlsoPurchasedTurboSeeding). NULL, so that no line item is
+        // later, until the seeding has set it. 0 once the seeding is complete
+        // and the row is an hour old, or gone. The statement that writes the
+        // pairs reads this itself, because it can change between two statements.
+        //
+        $left_to_seeding =
+            "SELECT IF(c.configuration_value = 'done' AND COALESCE(ap.last_purchased < NOW() - INTERVAL 1 HOUR, TRUE), 0, ap.times_purchased)
+               FROM " . TABLE_CONFIGURATION . ' c
+                    LEFT JOIN ' . TABLE_PRODUCTS_ALSO_PURCHASED . " ap
+                        ON ap.products_id = 0
+                       AND ap.also_products_id = 2
+              WHERE c.configuration_key = 'APT_SEED_PROGRESS'
+               LOCK IN SHARE MODE";
+
+        // -----
         // Pair the new product with every distinct product already inserted
         // for this order, in both directions. Tiny primary-key upserts; a
         // k-item order performs this k times for a total of k*(k-1) upserts.
         //
-        $this->safely(static fn() => $db->Execute(
-            'INSERT INTO ' . TABLE_PRODUCTS_ALSO_PURCHASED . '
-                (products_id, also_products_id, times_purchased, last_purchased)
-             SELECT DISTINCT op.products_id, ' . $products_id . ', 1, NOW()
-               FROM ' . TABLE_ORDERS_PRODUCTS . ' op
-              WHERE op.orders_id = ' . $orders_id . '
-                AND op.products_id <> ' . $products_id . '
-                AND op.products_id > 0
-                AND op.orders_products_id <> ' . $orders_products_id . '
-             ON DUPLICATE KEY UPDATE
-                times_purchased = times_purchased + 1,
-                last_purchased = NOW()'
-        ));
-
-        $this->safely(static fn() => $db->Execute(
-            'INSERT INTO ' . TABLE_PRODUCTS_ALSO_PURCHASED . '
-                (products_id, also_products_id, times_purchased, last_purchased)
-             SELECT DISTINCT ' . $products_id . ', op.products_id, 1, NOW()
-               FROM ' . TABLE_ORDERS_PRODUCTS . ' op
-              WHERE op.orders_id = ' . $orders_id . '
-                AND op.products_id <> ' . $products_id . '
-                AND op.products_id > 0
-                AND op.orders_products_id <> ' . $orders_products_id . '
-             ON DUPLICATE KEY UPDATE
-                times_purchased = times_purchased + 1,
-                last_purchased = NOW()'
-        ));
-
-        self::debugLog(['event' => 'observer_pairs_recorded', 'orders_id' => $orders_id, 'products_id' => $products_id]);
-    }
-
-    /**
-     * While the order history is being loaded, an order that the seeding has
-     * yet to reach is counted there and not here. See AlsoPurchasedTurboSeeding
-     * for the two rows that hold its position.
-     */
-    protected function isLeftToSeeding(int $orders_id): bool
-    {
-        global $db;
-
-        $seeding = $this->safely(static fn() => $db->ExecuteNoCache(
-            'SELECT c.configuration_value, ap.also_products_id, ap.times_purchased
-               FROM ' . TABLE_CONFIGURATION . ' c
-                    LEFT JOIN ' . TABLE_PRODUCTS_ALSO_PURCHASED . " ap
-                        ON ap.products_id = 0
-              WHERE c.configuration_key = 'APT_SEED_PROGRESS'"
-        ));
-        $loaded = 0;
-        $last = PHP_INT_MAX;
-        foreach ($seeding ?? [] as $row) {
-            if ($row['configuration_value'] === 'done') {
-                return false;
-            }
-            if ($row['also_products_id'] !== null) {
-                if ((int)$row['also_products_id'] === 0) {
-                    $loaded = (int)$row['times_purchased'];
-                } else {
-                    $last = (int)$row['times_purchased'];
-                }
-            }
+        $recorded = false;
+        foreach (['op.products_id, ' . $products_id, $products_id . ', op.products_id'] as $pair) {
+            $this->safely(static fn() => $db->Execute(
+                'INSERT INTO ' . TABLE_PRODUCTS_ALSO_PURCHASED . '
+                    (products_id, also_products_id, times_purchased, last_purchased)
+                 SELECT DISTINCT ' . $pair . ', 1, NOW()
+                   FROM ' . TABLE_ORDERS_PRODUCTS . ' op
+                  WHERE op.orders_id = ' . $orders_id . '
+                    AND op.products_id <> ' . $products_id . '
+                    AND op.products_id > 0
+                    AND op.orders_products_id <> ' . $orders_products_id . '
+                    AND ' . $orders_products_id . ' > (' . $left_to_seeding . ')
+                 ON DUPLICATE KEY UPDATE
+                    times_purchased = times_purchased + 1,
+                    last_purchased = NOW()'
+            ));
+            $recorded = $recorded || (int)$db->affectedRows() > 0;
         }
-        return $orders_id > $loaded && $orders_id <= $last;
+
+        // Nothing is recorded for the first product of an order, and for a line
+        // item that is left to the seeding.
+        self::debugLog(['event' => $recorded ? 'observer_pairs_recorded' : 'observer_nothing_recorded', 'orders_id' => $orders_id, 'products_id' => $products_id]);
     }
 
     /**
-     * A recommendation must never stop an order or a product page: a deadlock
-     * is tried again, and any other error is logged and answered with null.
+     * A recommendation must never stop an order or a product page. When two
+     * orders or the seeding get in each other's way (1213 is a deadlock, 1020 a
+     * record that changed meanwhile, on MariaDB 11.6 and later), the query is
+     * tried again. Any other error is logged and answered with null.
      */
     protected function safely(callable $query): ?\queryFactoryResult
     {
@@ -300,7 +273,7 @@ class AlsoPurchasedTurbo extends base
         for ($try = 1; $try <= 3; $try++) {
             $db->error_number = 0;
             $result = $query();
-            if ((int)$db->error_number !== 1213) {
+            if (!in_array((int)$db->error_number, [1020, 1213], true)) {
                 break;
             }
         }

@@ -3,6 +3,25 @@
 File headers (`@version` / `@updated`) record the release that LAST MODIFIED
 each file, not the current release — same convention as Zen Cart core.
 
+## v1.3.2 (12-25-2026)
+
+Deploy pattern: **Plugin Manager upgrade**. No new settings. If seeding was
+nearly finished, it starts over, and the upgrade says so: click **"Seed /
+resume from order history"**. If orders came in while v1.3.1 was seeding or
+rebuilding, a few counts can be off by one. **"Truncate and rebuild from
+scratch"** puts them right.
+
+- Fixed: an order that came in at the very moment a rebuild began or seeding
+  ended could be counted twice, or be left out. Every order is now counted
+  once, whenever it comes in.
+- Fixed: on MariaDB 11.6 and later, set to READ COMMITTED, an order could miss
+  a count and log a warning. The query is now tried again.
+- Fixed: a module with the stock line only inside a text was offered
+  **"Connect"**. Texts no longer count, like comments since v1.3.1.
+- The manifest names the oldest Zen Cart version, for the check that Zen Cart
+  3.0.0 adds.
+- README: questions go to the support thread, bug reports to GitHub.
+
 ## v1.3.1 (12-24-2026)
 
 Deploy pattern: **Plugin Manager upgrade**. No new settings. If seeding was

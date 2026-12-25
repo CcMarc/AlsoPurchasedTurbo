@@ -6,8 +6,8 @@
  * @author      Marcopolo
  * @copyright   2026
  * @license     GNU General Public License (GPL) - https://www.zen-cart.com/license/2_0.txt
- * @version     1.3.1
- * @updated     12-24-2026
+ * @version     1.3.2
+ * @updated     12-25-2026
  * @github      https://github.com/CcMarc/AlsoPurchasedTurbo
  */
 // The also-purchased module file that each storefront template loads, and where
@@ -125,16 +125,30 @@ class AlsoPurchasedTurboTemplates
         return $found > 0 && @file_put_contents($file, $content) === strlen($content);
     }
 
-    /** The file with its comments blanked out, every character in its place. */
+    /**
+     * The file with its comments and texts blanked out, every character in its
+     * place. A text without a $ stays: self::CONNECTED has one.
+     */
     private static function code(string $content): string
     {
         if (!function_exists('token_get_all')) {
             return $content;
         }
         $code = '';
+        $in_text = false;
         foreach (token_get_all($content) as $token) {
-            $text = is_array($token) ? $token[1] : $token;
-            $is_code = !is_array($token) || !in_array($token[0], [T_COMMENT, T_DOC_COMMENT, T_INLINE_HTML], true);
+            [$type, $text] = is_array($token) ? $token : [null, $token];
+            $is_code = !$in_text
+                && !in_array($type, [T_COMMENT, T_DOC_COMMENT, T_INLINE_HTML], true)
+                && !($type === T_CONSTANT_ENCAPSED_STRING && strpos($text, '$') !== false);
+            // Double quotes and heredocs with a variable come in several parts
+            if ($type === T_START_HEREDOC) {
+                $in_text = true;
+            } elseif ($type === T_END_HEREDOC) {
+                $in_text = false;
+            } elseif ($type === null && in_array($text, ['"', 'b"', '`'], true)) {
+                $in_text = !$in_text;
+            }
             $code .= $is_code ? $text : str_repeat(' ', strlen($text));
         }
         return $code;

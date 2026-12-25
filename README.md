@@ -132,14 +132,14 @@ Upload the new release's version folder alongside the old one inside
 button. Upgrades are idempotent: schema and settings are brought current,
 admin-edited values are never touched, and a complete pair table is kept.
 
-From v1.3.0 or earlier with seeding unfinished: it starts over. The upgrade
-says so, and a click on **"Seed / resume from order history"** loads the
-orders again.
+From v1.3.1 or earlier with seeding unfinished: it can start over. The
+upgrade says so, and a click on **"Seed / resume from order history"** loads
+the orders again.
 
-From v1.3.0 or earlier with seeding complete: click **"Truncate and rebuild
+From v1.3.1 or earlier with seeding complete: click **"Truncate and rebuild
 from scratch"** once if orders came in while you were seeding, or if you
-clicked Seed twice. Those versions could count such orders twice or leave the
-history out.
+clicked Seed twice. Those versions could count such orders twice or leave
+some out.
 
 From v1.2.1 or earlier on ZCA Bootstrap or a clone of it: open the Tools page
 afterwards and click **"Connect"**. Earlier versions had no effect there.
@@ -283,8 +283,8 @@ products** reclaims them.
 ## Links
 
 - [Download from the Zen Cart Plugin Library](https://www.zen-cart.com/plugins/also-purchased-turbo-vb2443)
-- [Zen Cart support thread](https://www.zen-cart.com/threads/207228)
-- [Questions and bug reports](https://github.com/CcMarc/AlsoPurchasedTurbo/issues)
+- [Questions: the Zen Cart support thread](https://www.zen-cart.com/threads/207228)
+- [Bug reports: GitHub issues](https://github.com/CcMarc/AlsoPurchasedTurbo/issues)
 - [Changelog](https://github.com/CcMarc/AlsoPurchasedTurbo/blob/main/CHANGELOG.md)
 
 ## Credits
